@@ -19,6 +19,7 @@ const driverName = "oceanbase"
 // connectDriver points the driver at GENIX_OCEANBASE_HOST / _PORT / _USER / _PASSWORD (default: the
 // homelab server, docs/OCEANBASE_PLAN.md §5). The conformance keyspace is the OceanBase database.
 func connectDriver() error {
+	db.SetFrameStorage(db.S3Frames)
 	host := os.Getenv("GENIX_OCEANBASE_HOST")
 	if host == "" {
 		host = "100.64.0.4"

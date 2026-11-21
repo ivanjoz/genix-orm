@@ -597,10 +597,12 @@ state item: pk = base pk ‖ 000, sk = "f" + name: gen, sh (shape), w (snapshot,
   listed. Before the first run builds the frame, a read fails with
   `ErrFrameNotBuilt`.
 - **Raw files for a client** (`ExecChanged(heldGeneration, heldFiles)`): the
-  client keeps the files and sends what it holds (`<keys>.<snapshot>.<slot>,…`);
-  the answer is a binary body with only the files it must replace, as current as
-  `Fresh()`. Stale copies are found through each file's slot in `dtf/versions`
-  (DATAFRAMES.md 3.4, 7.1).
+  client keeps the files and sends what it holds (`<keys>.<snapshot>[.<slot>],…`);
+  the answer is a colbin body (`db.EncodeChangedFiles`) with only the files it
+  must replace, as current as `Fresh()`. Stale copies are found through each
+  file's slot in `dtf/versions` (DATAFRAMES.md 3.4, 7.1).
+- dynamo keeps S3 frames: the program declares `db.SetFrameStorage(db.S3Frames)`
+  (genix-orm `db`) at boot, before the first table with DataFrames compiles.
 - **Rebuild** (`RebuildDataFrames(name)`, `""` every frame; also `Reprocess(true)`):
   sums what every record held at now − 2 minutes into a new generation, exact
   whatever writes land meanwhile.

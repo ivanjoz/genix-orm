@@ -117,15 +117,15 @@ func TestAggregateMatchesBruteForce(t *testing.T) {
 	}
 
 	// A client with no copies gets every selected file; decoded, they hold the same rows. Holding them
-	// at the answer's snapshot, it gets nothing more until a row changes after it.
+	// at the answer's snapshot, it gets nothing more until a row changes after it. A table frame's files
+	// carry no slot.
 	answer := frame.ChangedFilesOfAggregate(scanned, selection, "", nil, 1_000_000)
-	decoded, err := DecodeChangedFiles(AppendChangedFiles(nil, answer))
-	if err != nil {
-		t.Fatal(err)
-	}
 	var fromFiles []Row
 	held := []HeldFile{}
-	for _, changed := range decoded.Files {
+	for _, changed := range answer.Files {
+		if changed.Slot != 0 {
+			t.Fatalf("a table frame's file has slot %d", changed.Slot)
+		}
 		file, err := DecodeFile(changed.Content, len(frame.Rows), frame.SumsCount)
 		if err != nil {
 			t.Fatal(err)
@@ -139,11 +139,11 @@ func TestAggregateMatchesBruteForce(t *testing.T) {
 	if len(fromFiles) != len(expected) {
 		t.Fatalf("files hold %d rows, expected %d", len(fromFiles), len(expected))
 	}
-	if again := frame.ChangedFilesOfAggregate(scanned, selection, decoded.Generation, held, 1_000_000); len(again.Files) != 0 {
+	if again := frame.ChangedFilesOfAggregate(scanned, selection, answer.Generation, held, 1_000_000); len(again.Files) != 0 {
 		t.Fatalf("an up-to-date client got %d files", len(again.Files))
 	}
 	scanned[0].Updated = 2_000_000
-	if again := frame.ChangedFilesOfAggregate(scanned, selection, decoded.Generation, held, 2_000_100); len(again.Files) != 1 {
+	if again := frame.ChangedFilesOfAggregate(scanned, selection, answer.Generation, held, 2_000_100); len(again.Files) != 1 {
 		t.Fatalf("one changed file: got %d files", len(again.Files))
 	}
 }

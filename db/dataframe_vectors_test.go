@@ -1,4 +1,4 @@
-package dataframe
+package db
 
 import (
 	"encoding/hex"
@@ -6,11 +6,15 @@ import (
 	"os"
 	"reflect"
 	"testing"
+
+	"github.com/ivanjoz/colbin"
+	"github.com/ivanjoz/genix-orm/dataframe"
 )
 
-// frameWireVectors is testdata/frame_wire_vectors.json, which genix-ui's frame wire test reads too:
-// the two implementations must read the same bytes. GENIX_UPDATE_VECTORS=1 rewrites it from
-// makeFrameWireVectors; otherwise the encoder must still produce exactly it.
+// frameWireVectors is ../dataframe/testdata/frame_wire_vectors.json, which genix-ui's frame wire test
+// reads too: the two implementations must read the same bytes. GENIX_UPDATE_VECTORS=1 rewrites it from
+// makeFrameWireVectors; otherwise the encoders must still produce exactly it. It lives here and not in
+// dataframe because the answers are colbin messages (EncodeChangedFiles), and dataframe has no colbin.
 type frameWireVectors struct {
 	Files []frameFileVector   `json:"files"`
 	Wire  []frameAnswerVector `json:"wire"`
@@ -46,13 +50,14 @@ type frameAnswerFileVector struct {
 }
 
 type frameHeldVector struct {
-	Files []HeldFile `json:"files"`
-	Text  string     `json:"text"`
+	Files []dataframe.HeldFile `json:"files"`
+	Text  string               `json:"text"`
 }
 
 // makeFrameWireVectors covers each step of the codec (one and three nested Rows columns, a block
 // boundary at 128 rows, the divisor, negative sums, patches past 32 bits, constant columns, the zero
-// sums mask, a file without rows) and the wire around them.
+// sums mask, a file without rows), files with a slot (S3 frames) and without (table frames), and the
+// wire around them.
 func makeFrameWireVectors() frameWireVectors {
 	single := frameFileVector{Name: "one-rows-column", Snapshot: 396172200, Slot: 7,
 		Rows: [][]int64{{1001, 1002, 1005, 1100}}, Sums: [][]int64{{120, 60, 300, -40}, {10, 5, 20, 0}}}
@@ -70,17 +75,18 @@ func makeFrameWireVectors() frameWireVectors {
 		}
 		nested.Sums[2] = append(nested.Sums[2], points)
 	}
-	empty := frameFileVector{Name: "no-rows", Snapshot: 396173000, Slot: 3, Rows: [][]int64{{}, {}}, Sums: [][]int64{{}}}
-	// A sale summary day: products × divisor (constant 1 but for one), the sub-unit and debt sums empty
-	// but one sub sum, behind the zero sums mask.
-	masked := frameFileVector{Name: "zero-sums-mask", Snapshot: 396174000, Slot: 9, UsesZeroSumsMask: true,
+	// A table frame's files carry no slot.
+	empty := frameFileVector{Name: "no-rows", Snapshot: 396173000, Rows: [][]int64{{}, {}}, Sums: [][]int64{{}}}
+	// A sale summary day of a table frame: products × divisor (constant 1 but for one), the sub-unit and
+	// debt sums empty but one sub sum, behind the zero sums mask.
+	masked := frameFileVector{Name: "zero-sums-mask", Snapshot: 396174000, UsesZeroSumsMask: true,
 		Rows: [][]int64{{101, 102, 103, 107}, {1, 1, 1, 6}},
 		Sums: [][]int64{{2500, 1250, 900, 4000}, {0, 0, 0, 0}, {3, 1, 2, 1}, {0, 0, 0, 4}, {0, 0, 0, 0}, {0, 0, 0, 0}}}
 	vectors := frameWireVectors{Files: []frameFileVector{single, nested, empty, masked}}
 
 	contentByName := map[string][]byte{}
 	for i, vector := range vectors.Files {
-		content := EncodeFile(File{Snapshot: vector.Snapshot, Slot: vector.Slot, Rows: vector.Rows, Sums: vector.Sums, UsesZeroSumsMask: vector.UsesZeroSumsMask})
+		content := dataframe.EncodeFile(dataframe.File{Snapshot: vector.Snapshot, Slot: vector.Slot, Rows: vector.Rows, Sums: vector.Sums, UsesZeroSumsMask: vector.UsesZeroSumsMask})
 		vectors.Files[i].Hex, contentByName[vector.Name] = hex.EncodeToString(content), content
 	}
 	vectors.Wire = []frameAnswerVector{
@@ -92,32 +98,66 @@ func makeFrameWireVectors() frameWireVectors {
 				{Keys: []int64{2602, 4}, Snapshot: 396173000},
 			}},
 		{Name: "nothing-changed", Generation: "P4F-6sW", RowColumnCount: 3, SumsCount: 3, Snapshot: 396172100, Files: []frameAnswerFileVector{}},
-		{Name: "masked-file", Generation: "P4F-6sX", RowColumnCount: 2, SumsCount: 6, Snapshot: 396174000,
-			Files: []frameAnswerFileVector{{Keys: []int64{20500}, Snapshot: 396174000, Slot: 9, File: "zero-sums-mask"}}},
+		// A table frame's answer: its generation is the aggregate shape, its files have no slot.
+		{Name: "table-frame-files", Generation: "3fa91c0e", RowColumnCount: 2, SumsCount: 6, Snapshot: 396174000,
+			Files: []frameAnswerFileVector{
+				{Keys: []int64{20500, 1}, Snapshot: 396174000, File: "zero-sums-mask"},
+				{Keys: []int64{20501, 1}, Snapshot: 396174000},
+			}},
 	}
 	for i, vector := range vectors.Wire {
-		answer := ChangedFiles{Generation: vector.Generation, RowColumnCount: vector.RowColumnCount, SumsCount: vector.SumsCount, Snapshot: vector.Snapshot}
-		for _, file := range vector.Files {
-			answer.Files = append(answer.Files, ChangedFile{Keys: file.Keys, Snapshot: file.Snapshot, Slot: file.Slot, Content: contentByName[file.File]})
+		body, err := EncodeChangedFiles(answerOfVector(vector, contentByName))
+		if err != nil {
+			panic(err)
 		}
-		vectors.Wire[i].Hex = hex.EncodeToString(AppendChangedFiles(nil, answer))
+		vectors.Wire[i].Hex = hex.EncodeToString(body)
 	}
-	held := []HeldFile{{Keys: []int64{2601, 4}, Snapshot: 396172800, Slot: 255}, {Keys: []int64{2602, 4}, Snapshot: 396173000}}
-	vectors.Held = []frameHeldVector{{Files: held, Text: FormatHeldFiles(held)}}
+	held := []dataframe.HeldFile{{Keys: []int64{2601, 4}, Snapshot: 396172800, Slot: 255}, {Keys: []int64{2602, 4}, Snapshot: 396173000}}
+	vectors.Held = []frameHeldVector{{Files: held, Text: dataframe.FormatHeldFiles(held)}}
 	return vectors
 }
 
+func answerOfVector(vector frameAnswerVector, contentByName map[string][]byte) dataframe.ChangedFiles {
+	answer := dataframe.ChangedFiles{Generation: vector.Generation, RowColumnCount: vector.RowColumnCount, SumsCount: vector.SumsCount, Snapshot: vector.Snapshot}
+	for _, file := range vector.Files {
+		answer.Files = append(answer.Files, dataframe.ChangedFile{Keys: file.Keys, Snapshot: file.Snapshot, Slot: file.Slot, Content: contentByName[file.File]})
+	}
+	return answer
+}
+
 func TestFrameWireVectors(t *testing.T) {
-	path := "testdata/frame_wire_vectors.json"
+	path := "../dataframe/testdata/frame_wire_vectors.json"
 	vectors := makeFrameWireVectors()
+	contentByName := map[string][]byte{}
 	for _, vector := range vectors.Files {
 		content, _ := hex.DecodeString(vector.Hex)
-		decoded, err := DecodeFile(content, len(vector.Rows), len(vector.Sums))
+		contentByName[vector.Name] = content
+		decoded, err := dataframe.DecodeFile(content, len(vector.Rows), len(vector.Sums))
 		if err != nil || decoded.Snapshot != vector.Snapshot || decoded.Slot != vector.Slot || decoded.UsesZeroSumsMask != vector.UsesZeroSumsMask {
 			t.Fatalf("%s: %+v, %v", vector.Name, decoded, err)
 		}
-		if decoded.rowCount() > 0 && (!reflect.DeepEqual(decoded.Rows, vector.Rows) || !reflect.DeepEqual(decoded.Sums, vector.Sums)) {
+		if len(vector.Rows[0]) > 0 && (!reflect.DeepEqual(decoded.Rows, vector.Rows) || !reflect.DeepEqual(decoded.Sums, vector.Sums)) {
 			t.Fatalf("%s does not read back", vector.Name)
+		}
+	}
+	// Each answer reads back through colbin as the answer it was written from.
+	for _, vector := range vectors.Wire {
+		body, _ := hex.DecodeString(vector.Hex)
+		var decoded dataframe.ChangedFiles
+		if err := colbin.Unmarshal(body, &decoded); err != nil {
+			t.Fatalf("%s: %v", vector.Name, err)
+		}
+		expected := answerOfVector(vector, contentByName)
+		if decoded.Generation != expected.Generation || decoded.RowColumnCount != expected.RowColumnCount || decoded.SumsCount != expected.SumsCount ||
+			decoded.Snapshot != expected.Snapshot || len(decoded.Files) != len(expected.Files) {
+			t.Fatalf("%s: decoded %+v", vector.Name, decoded)
+		}
+		for position, file := range decoded.Files {
+			expectedFile := expected.Files[position]
+			if !reflect.DeepEqual(file.Keys, expectedFile.Keys) || file.Snapshot != expectedFile.Snapshot || file.Slot != expectedFile.Slot ||
+				string(file.Content) != string(expectedFile.Content) {
+				t.Fatalf("%s file %d: decoded %+v", vector.Name, position, file)
+			}
 		}
 	}
 	written, err := json.MarshalIndent(vectors, "", "\t")

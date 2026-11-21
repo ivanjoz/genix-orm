@@ -94,8 +94,8 @@ func (Exec[TableT, RecordT]) QueryFrameRows(request db.FrameRequest) ([]datafram
 	return nil, nil, errNotImplemented
 }
 
-func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
-	return nil, errNotImplemented
+func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
+	return dataframe.ChangedFiles{}, errNotImplemented
 }
 
 // CompileTable has no error return in the contract, and a nil Table would only fail later at a

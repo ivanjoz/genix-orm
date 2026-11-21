@@ -44,32 +44,18 @@ func TestVersionsAllocateRoundRobinAndOnlyRaise(t *testing.T) {
 	}
 }
 
-// TestChangedFilesWire: the body and the held files read back what was written; every proper prefix
-// of a body is refused.
-func TestChangedFilesWire(t *testing.T) {
-	answer := ChangedFiles{Generation: "P4F-6sV", RowColumnCount: 2, SumsCount: 1, Snapshot: 396172115, Files: []ChangedFile{
-		{Keys: []int64{2601}, Snapshot: 396172200, Slot: 7, Content: EncodeFile(File{Snapshot: 396172200, Slot: 7, Rows: [][]int64{{3}, {9}}, Sums: [][]int64{{1}}})},
-		{Keys: []int64{2602, 4}, Snapshot: 396172200},
-	}}
-	body := AppendChangedFiles(nil, answer)
-	decoded, err := DecodeChangedFiles(body)
-	if err != nil || !reflect.DeepEqual(decoded, answer) {
-		t.Fatalf("decoded %+v, err %v", decoded, err)
-	}
-	for length := range len(body) {
-		if _, err := DecodeChangedFiles(body[:length]); err == nil {
-			t.Fatalf("a %d-byte prefix of a %d-byte body decoded", length, len(body))
-		}
-	}
+// TestHeldFilesText: the held files read back what was written; a copy without a slot (a table frame's,
+// or an S3 frame's on slot 0) is written without one.
+func TestHeldFilesText(t *testing.T) {
 	held := []HeldFile{{Keys: []int64{2601}, Snapshot: 396172200, Slot: 7}, {Keys: []int64{2602, 4, 1}, Snapshot: 5}}
 	text := FormatHeldFiles(held)
-	if text != "2601.396172200.7,2602_4_1.5.0" {
+	if text != "2601.396172200.7,2602_4_1.5" {
 		t.Fatalf("held files text %q", text)
 	}
 	if parsed, err := ParseHeldFiles(text); err != nil || !reflect.DeepEqual(parsed, held) {
 		t.Fatalf("parsed %+v, err %v", parsed, err)
 	}
-	for _, bad := range []string{"2601", "2601.x.1", "2601.5.256", "-1.5.1", "a_b.5.1"} {
+	for _, bad := range []string{"2601", "2601.x.1", "2601.5.256", "2601.5.0", "2601.5.1.2", "-1.5.1", "a_b.5.1"} {
 		if _, err := ParseHeldFiles(bad); err == nil {
 			t.Fatalf("held files %q parsed", bad)
 		}

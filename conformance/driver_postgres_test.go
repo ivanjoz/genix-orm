@@ -20,6 +20,7 @@ const driverName = "postgres"
 // load-test container, 127.0.0.1:5433; GENIX_POSTGRES_DATABASE picks the database, for YugabyteDB
 // YSQL). The conformance keyspace is a PostgreSQL schema.
 func connectDriver() error {
+	db.SetFrameStorage(db.TableFrames)
 	host := os.Getenv("GENIX_POSTGRES_HOST")
 	if host == "" {
 		host = "127.0.0.1"

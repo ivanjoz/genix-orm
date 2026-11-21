@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	"github.com/ivanjoz/genix-orm/dataframe"
+	"github.com/ivanjoz/genix-orm/db"
 )
 
 // FrameRow is one row of a DataFrame file, as Group is one GroupBy counter.
@@ -139,8 +140,9 @@ func (q *frameQueryState) setRowKey(keyPtr unsafe.Pointer, row dataframe.Row) {
 }
 
 // ExecChanged answers a client that keeps the raw files of the selection: heldGeneration and
-// heldFiles ("<keys>.<snapshot>.<slot>,…") describe its copies, and the answer is the wire body of
-// the files it must replace, as current as the records (dataframe/changed.go). Fresh is implied.
+// heldFiles ("<keys>.<snapshot>[.<slot>],…") describe its copies, and the answer is the wire body of
+// the files it must replace (db.EncodeChangedFiles), as current as the records (dataframe/changed.go).
+// Fresh is implied.
 func (q *frameQueryState) ExecChanged(heldGeneration string, heldFiles string) ([]byte, error) {
 	if q.planErr != nil {
 		return nil, q.planErr
@@ -161,7 +163,7 @@ func (q *frameQueryState) ExecChanged(heldGeneration string, heldFiles string) (
 	if err != nil {
 		return nil, err
 	}
-	return dataframe.AppendChangedFiles(nil, answer), nil
+	return db.EncodeChangedFiles(answer)
 }
 
 // selection reads the predicates: an Eq or Between on Keys[0], then Eqs on a leading run of the rest.

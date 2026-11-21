@@ -127,6 +127,9 @@ func configureDataFrames(table *ObTable, schema db.TableSchema, schemaStruct ref
 		}
 		specs[specIndex].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
+	if err := db.CheckFrameStorage(table.Name, "obdriver", db.S3Frames); err != nil {
+		fail("%v", err)
+	}
 	frames, err := dataframe.Compile(table.Name, uint64(table.ID), specs)
 	if err != nil {
 		fail("%v", err)
@@ -543,24 +546,24 @@ func (table *ObTable) readFrameRows(request db.FrameRequest) ([]dataframe.Row, *
 	return rows, frame, err
 }
 
-func (table *ObTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func (table *ObTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	frame, selection, err := table.frameOfRequest(request)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	held, err := dataframe.ParseHeldFiles(heldFiles)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	backend, err := newFrameBackend(table)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	answer, err := dataframe.ReadChanged(backend.Table, frame, backend, cache.FileStore(), int64(request.Partition), selection, heldGeneration, held, backend.startedAt)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
-	return dataframe.AppendChangedFiles(nil, answer), nil
+	return answer, nil
 }
 
 // setFrameRowKey sets the frame's Keys and Rows columns of the key record. A ToFrames frame names a

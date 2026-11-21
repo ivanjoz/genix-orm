@@ -141,6 +141,9 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 		}
 		specs[specIndex].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
+	if err := db.CheckFrameStorage(table.Name, "mariadbdriver", db.TableFrames); err != nil {
+		fail("%v", err)
+	}
 	frames, err := dataframe.Compile(table.Name, uint64(table.ID), specs)
 	if err != nil {
 		fail("%v", err)
@@ -704,39 +707,39 @@ func (table *MariaTable) readFrameRows(request db.FrameRequest) ([]dataframe.Row
 // committed between them stamped its mark after the answer's snapshot (now − TargetLag), so the next
 // read resends its file, and a cache saved meanwhile no longer matches its mark. A derived frame
 // plans and encodes with its own columns over its source's marks and aggregate rows.
-func (table *MariaTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func (table *MariaTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	frame, selection, err := table.frameOfRequest(request)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	held, err := dataframe.ParseHeldFiles(heldFiles)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	partition := int64(request.Partition)
 	marks, err := table.readSelectionFileMarks(frame, partition, selection)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	plan := frame.PlanChangedFiles(marks, selection, heldGeneration, held)
 	cachedContents := map[dataframe.FileMark][]byte{}
 	if frame.UsesFileCache {
 		if cachedContents, err = table.readCachedFiles(frame, plan.Send); err != nil {
-			return nil, err
+			return dataframe.ChangedFiles{}, err
 		}
 	}
 	storedFrame := storedFrameOf(frame)
 	aggregateRows, err := table.readAggregateRanges(storedFrame, storedFrame.AggregateRangesOf(partition, plan.UncachedFiles(cachedContents)))
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	now := utils.SUnixTimeOf(db.Now())
 	answer, builtContents, err := frame.ChangedFilesOfPlan(plan, aggregateRows, cachedContents, selection, now)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	table.cacheBuiltFiles(frame, builtContents, now)
-	return dataframe.AppendChangedFiles(nil, answer), nil
+	return answer, nil
 }
 
 // readCachedFiles reads the cached files of the marks whose cache is current (HasCurrentCache), by

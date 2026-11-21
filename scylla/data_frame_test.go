@@ -72,6 +72,7 @@ func (e frameSaleSchema) GetSchema() TableSchema {
 func compiledFrameSaleTable(t *testing.T) ScyllaTable {
 	t.Helper()
 	resetORMTableCachesForTesting()
+	db.SetFrameStorage(db.S3Frames)
 	return MakeScyllaTable[frameSaleRecord, frameSaleSchema]()
 }
 

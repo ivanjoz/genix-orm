@@ -10,6 +10,8 @@ require (
 	github.com/viant/xunsafe v0.11.0
 )
 
+require github.com/ivanjoz/colbin v0.11.0 // indirect
+
 replace github.com/ivanjoz/genix-orm/utils => ../utils
 
 replace github.com/ivanjoz/genix-orm/dataframe => ../dataframe

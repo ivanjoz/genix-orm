@@ -403,7 +403,7 @@ func (frame *Frame) ChangedFilesOfAggregate(aggregateRows []AggregateRow, select
 		keys, _ := frame.unpackKey(aggregateRows[runStart].PackedKey)
 		runPart := aggregateRows[runStart].Part
 		runEnd, lastUpdated := runStart, int64(0)
-		file := File{Snapshot: snapshot, Slot: 1, Rows: make([][]int64, len(frame.Rows)), Sums: make([][]int64, frame.SumsCount), UsesZeroSumsMask: frame.UsesZeroSumsMask}
+		file := File{Snapshot: snapshot, Rows: make([][]int64, len(frame.Rows)), Sums: make([][]int64, frame.SumsCount), UsesZeroSumsMask: frame.UsesZeroSumsMask}
 		for ; runEnd < len(aggregateRows); runEnd++ {
 			rowKeys, rowValues := frame.unpackKey(aggregateRows[runEnd].PackedKey)
 			if aggregateRows[runEnd].Part != runPart || !slices.Equal(rowKeys, keys) {
@@ -432,7 +432,7 @@ func (frame *Frame) ChangedFilesOfAggregate(aggregateRows []AggregateRow, select
 		if (isHeld && heldSnapshot >= lastUpdated) || (!isHeld && !hasRows) {
 			continue
 		}
-		changed := ChangedFile{Keys: fileKeys, Snapshot: snapshot, Slot: 1}
+		changed := ChangedFile{Keys: fileKeys, Snapshot: snapshot}
 		if hasRows {
 			changed.Content = EncodeFile(file)
 		}
@@ -442,7 +442,7 @@ func (frame *Frame) ChangedFilesOfAggregate(aggregateRows []AggregateRow, select
 	for _, heldFile := range held {
 		if token := keysToken(heldFile.Keys); !isAnswered[token] && frame.isSelectedFile(heldFile.Keys, selection) {
 			isAnswered[token] = true
-			answer.Files = append(answer.Files, ChangedFile{Keys: heldFile.Keys, Snapshot: snapshot, Slot: 1})
+			answer.Files = append(answer.Files, ChangedFile{Keys: heldFile.Keys, Snapshot: snapshot})
 		}
 	}
 	return answer

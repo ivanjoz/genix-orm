@@ -22,6 +22,7 @@ const driverName = "scylla"
 
 // connectDriver dials GENIX_ORM_SCYLLA_TEST (host:port of a throwaway node).
 func connectDriver() error {
+	db.SetFrameStorage(db.S3Frames)
 	address := os.Getenv("GENIX_ORM_SCYLLA_TEST")
 	if address == "" {
 		return errors.New("set GENIX_ORM_SCYLLA_TEST=host:port to run the conformance suite on Scylla")

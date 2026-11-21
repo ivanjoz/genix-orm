@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/ivanjoz/genix-orm/dataframe"
+	"github.com/ivanjoz/genix-orm/db"
 )
 
 // ── DataFrame test entity: enrollments summed per year and program, one row per employee. The
@@ -69,7 +70,11 @@ func (e *frameEnrollment) toActivityLines(lines []frameActivityLine) []frameActi
 	return append(lines, frameActivityLine{Year: e.Year, ActivityID: e.ActivityID, Minutes: e.Minutes})
 }
 
-var frameEnrollments = NewRepo[frameEnrollmentTable, frameEnrollment]()
+// The repo compiles at package init, before any TestMain: the frame storage is declared right here.
+var frameEnrollments = func() *Repo[frameEnrollmentTable, frameEnrollment] {
+	db.SetFrameStorage(db.S3Frames)
+	return NewRepo[frameEnrollmentTable, frameEnrollment]()
+}()
 
 func TestDataFrameDeclarationRules(t *testing.T) {
 	updatedGSI := func(t *frameEnrollmentTable) []Index { return []Index{{Slot: G1, Keys: Cols(t.Updated.Size(32))}} }

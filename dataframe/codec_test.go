@@ -385,3 +385,27 @@ func TestFrameFileNestedRowsSize(t *testing.T) {
 	}
 	t.Log(report.String())
 }
+
+// TestSlotIsOptional: an S3 frame's file carries its slot behind the slot flag; a table frame's
+// (slot 0) carries neither and is a byte shorter. Both read back their slot; the flag with a slot 0
+// byte is corrupt.
+func TestSlotIsOptional(t *testing.T) {
+	file := File{Snapshot: 396172200, Rows: [][]int64{{3, 4}}, Sums: [][]int64{{10, 20}}}
+	withoutSlot := EncodeFile(file)
+	file.Slot = 9
+	withSlot := EncodeFile(file)
+	if withoutSlot[0]&slotFlag != 0 || withSlot[0]&slotFlag == 0 || withSlot[1] != 9 || len(withSlot) != len(withoutSlot)+1 {
+		t.Fatalf("with slot % x, without % x", withSlot, withoutSlot)
+	}
+	for content, expectedSlot := range map[string]uint8{string(withoutSlot): 0, string(withSlot): 9} {
+		decoded, err := DecodeFile([]byte(content), 1, 1)
+		if err != nil || decoded.Slot != expectedSlot || !reflect.DeepEqual(decoded.Sums, file.Sums) {
+			t.Fatalf("decoded %+v, %v", decoded, err)
+		}
+	}
+	zeroSlot := slices.Clone(withSlot)
+	zeroSlot[1] = 0
+	if _, err := DecodeFile(zeroSlot, 1, 1); err == nil {
+		t.Fatal("a slot flag with slot 0 decoded")
+	}
+}

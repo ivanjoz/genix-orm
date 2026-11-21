@@ -286,7 +286,9 @@ func shapeOf(frame Frame, version int) string {
 		}
 		return strings.Join(ids, ".")
 	}
-	layout := fmt.Sprintf("v7|%d|%s|%s|%s|%t|%t", version, columnIDs(frame.Keys), columnIDs(frame.Rows), columnIDs(frame.Sums), frame.CountsRecords, frame.UsesZeroSumsMask)
+	// The file format version is part of it: a new format rebuilds every frame and gives clients a new
+	// generation, so no copy in the old format is read again.
+	layout := fmt.Sprintf("v7|f%d|%d|%s|%s|%s|%t|%t", formatVersion, version, columnIDs(frame.Keys), columnIDs(frame.Rows), columnIDs(frame.Sums), frame.CountsRecords, frame.UsesZeroSumsMask)
 	// Only a frame with a Part names it, so the shape of every other frame stays what it was.
 	if frame.Part != nil {
 		layout += fmt.Sprintf("|part:%d,%d,%t,%t", frame.Part.ColumnID, frame.Part.Bits, frame.UsesInt64Part, frame.UsesWeekSpread)

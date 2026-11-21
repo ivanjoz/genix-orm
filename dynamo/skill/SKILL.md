@@ -403,10 +403,12 @@ Enrollments.QueryFrame("enrollment-report").Between(Enrollments.T.Year, 2025, 20
 body, err := Enrollments.QueryFrame("enrollment-report").Eq(Enrollments.T.Year, 2026).ExecChanged(req.Params["g"], req.Params["h"])
 ```
 
-- **Raw files in the browser:** a route answers `ExecChanged(g, h)` as `application/octet-stream`;
-  genix-ui's frame cache sends `g` (generation) and `h` (`<keys>.<snapshot>.<slot>,…`) and decodes
-  the files itself. A copy is refetched when its slot in `dtf/versions` moved past it, or a record
-  written since the last run touches it.
+- **Raw files in the browser:** a route answers `ExecChanged(g, h)` as `application/octet-stream`, a
+  colbin message; genix-ui's frame cache sends `g` (generation) and `h` (`<keys>.<snapshot>[.<slot>],…`)
+  and decodes the files itself. A copy is refetched when its slot in `dtf/versions` moved past it, or
+  a record written since the last run touches it.
+- **Frame storage:** dynamo keeps S3 frames. Declare `db.SetFrameStorage(db.S3Frames)` (genix-orm `db`)
+  at boot, before the first table with DataFrames compiles: without it the compile panics.
 
 - **Freshness:** every item keeps, in its own attribute `cgl`, the values its frame fields held
   before each change of the last ~36 h. A run every 10 minutes (berryapps: the `frames-materialize`

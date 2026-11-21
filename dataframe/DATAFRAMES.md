@@ -4,9 +4,27 @@ A DataFrame is a **precomputed group-by report of a table, stored as small colum
 file store (S3). It answers questions like "minutes and points per employee, for a year and a
 program" with one GET, without reading the records.
 
-This module holds all the logic and no database code. A backend (genix-orm's `dynamo` and `scylla`)
+This module holds all the logic and no database code. A backend (genix-orm's `dynamo`, `scylla` and `obdriver`)
 plugs in through the `Backend` interface, a `utils.FileStore`, and a few duties on its write path
 (section 9). It depends only on the standard library and genix-orm's `utils`.
+
+### Frame storage: S3 frames and table frames
+
+A program declares once at boot where its frames live, `db.SetFrameStorage(...)` (genix-orm `db`,
+`FrameStorage`). Each driver keeps frames one way only and refuses to compile a table with DataFrames
+under another declaration (`db.CheckFrameStorage`), so a wrong or missing declaration fails at schema
+compile, never silently.
+
+| | `db.S3Frames` | `db.TableFrames` |
+|---|---|---|
+| Drivers | dynamo, scylla, obdriver | mariadbdriver, pgdriver |
+| Where the rows live | columnar files in the file store (S3), sections 3–7 | an aggregate table kept exact in each write's transaction, section 8.1 |
+| How a client's stale copies are found | the versions file and each file's **slot** (3.4) | a moment per file: mariadb's file marks (8.2), postgres' rows |
+| Generation | the build's folder (3.1): a rebuild changes it | the aggregate table's shape (`AggregateShape`): only a new declaration changes it |
+| Slot in the file and the wire | 1..255 | none (0): the byte is not written |
+
+Sections 2–7 and 9–12 describe S3 frames; section 8 describes what both declare and what only table
+frames have. The file format (3.3) and the wire (7.1) are shared.
 
 A frame follows the table's **partition** (a company): every partition has its own files, versions
 file, state and lock, and a read names one partition. Partitions are compacted and rebuilt apart, so
@@ -169,8 +187,10 @@ column per Sum (in declaration order), then the record count when the frame has 
 stored as integers, `round(v × 10⁶)`, so adding and subtracting the same value is exact.
 
 ```text
-u8       format version (4), bit 7 set when the file carries the zero sums mask
-u8       slot: the file's versions slot, 1..255 (section 3.4)
+u8       format version (5), bit 7 set when the file carries the zero sums mask, bit 6 when a
+         slot follows
+[u8      slot: the file's versions slot, 1..255 (section 3.4). S3 frames only: a file without
+         the byte reads as slot 0]
 uvarint  snapshot: the SUnixTime this file is exact at
 uvarint  row count n                       (nothing follows when n = 0)
 rows     the Rows columns, nested (below)
@@ -233,10 +253,15 @@ Worked example: the file above (3 rows, two Sums).
 | RecordedMinutes | 120, 60, 300 | min 60: 60, 0, 240 | 10 | 6, 0, 24 | 5 bits |
 | Points | 10, 5, 20 | min 5: 5, 0, 15 | 5 | 1, 0, 3 | 2 bits |
 
-The whole file is 23 bytes, 8 of them header. A file of thousands of rows stays a few bytes per row.
+The whole file is 23 bytes, 8 of them header (7 on a table frame, without the slot). The format
+version is part of every frame's shape: a new format rebuilds every frame and gives clients a new
+generation, so no copy in the old format is read again. A file of thousands of rows stays a few bytes per row.
 `codec_test.go` compares the sizes with and without each step.
 
 ### 3.4 The versions file: which copies are stale
+
+S3 frames only. A table frame knows the moment each file last changed exactly (8.2), so it has no
+versions file and its files no slot.
 
 A client (the browser) keeps raw files and must learn which of its copies changed without asking
 for each one. `dtf/<table id>/<partition>.versions` (1,025 bytes) answers that for every frame of
@@ -397,8 +422,10 @@ and decodes them itself. The client sends the generation of its copies and, per 
 snapshot and slot, in the query string:
 
 ```text
-g=P49QA9-&h=2026_3.396172200.7,2026_4.396172200.12      <keys '_'-joined>.<snapshot>.<slot>
+g=P49QA9-&h=2026_3.396172200.7,2026_4.396172200.12      <keys '_'-joined>.<snapshot>[.<slot>]
 ```
+
+A copy without a slot (a table frame's, or an S3 frame's slot 0) is sent as `<keys>.<snapshot>`.
 
 The answer holds only the selected files the client must replace:
 
@@ -414,17 +441,25 @@ raised the file's slot past S before moving w) or is among the records written a
 client ends as current as a fresh read. Held copies in the selection are always checked, even
 unlisted ones, so a file whose records all left is answered empty.
 
-The wire body (`AppendChangedFiles`, `DecodeChangedFiles`; the browser has its own decoder):
+Table frames answer the same request from their marks or rows (8.2): every held copy older than its
+file's moment, every file the client doesn't hold, and every held file that no longer exists (empty).
+
+The wire body is a `ChangedFiles` (`changed.go`) as a self-describing colbin message, which genix-orm's
+`db.EncodeChangedFiles` writes (`db.FrameQuery.ExecChanged` and dynamo's `ExecChanged` both call it):
 
 ```text
-u8       wire version (1)
-uvarint  generation length, generation bytes
-u8       Rows columns, u8 summed columns (Sums, then the count): what the files decode with
-uvarint  w: the frame's snapshot
-uvarint  file count
-file*    uvarint key count, uvarint × keys, uvarint snapshot, u8 slot,
-         uvarint content length (0 = no rows), the file's bytes (3.3)
+Generation      string    the build's (S3 frames) or the aggregate shape (table frames)
+RowColumnCount  uint8     Rows columns: what the files decode with
+SumsCount       uint8     summed columns (Sums, then the count)
+Snapshot        int64     w: the frame's snapshot
+Files           list of   Keys []int64, Snapshot int64, Slot uint8, Content []byte (the file, 3.3;
+                          nil = no rows)
 ```
+
+colbin writes no zero value: a table frame's files carry no slot, and an answer with nothing to
+replace no Files. The browser decodes it with `colbin/decode`, which gives each `Content` as a
+`Uint8Array` to keep as is. A body cut between two fields still decodes (colbin has no end marker), so
+genix-ui refuses an answer without a generation, Rows columns or a snapshot.
 
 ## 8. Declaring frames
 
@@ -633,8 +668,8 @@ now. `FileState` implements the five state methods over a file of the store.
   crash halfway, forced rebuilds of one partition and a tiny slot cycle (2 slots), over records
   spread on 3 partitions, every check per partition. Its frames cover columns, a nested masked
   frame, and a ToFrames frame giving several lines per record (repeated rows included). A simulated
-  client per partition syncs through `ReadChanged` and the wire at random moments and must always
-  match the brute force.
+  client per partition syncs through `ReadChanged` and the held-files text at random moments and must
+  always match the brute force.
 - `TestReadsCompactWhenDue`: the first read builds a partition, `CompactOn.Records` and
   `CompactOn.Seconds` each make a read compact once, and a compaction that finds the state moved by
   the holder before it leaves it.
@@ -642,13 +677,16 @@ now. `FileState` implements the five state methods over a file of the store.
   changes after a window's start) and checks `linesAt` against the recorded history.
 - `state_file_test.go` covers `FileState`: a held lock refuses a second taker, and a holder another
   run overtook fails its commit.
-- `changed_test.go` covers the versions file (round-robin, raise-only, no-op writes) and the wire.
+- `changed_test.go` covers the versions file (round-robin, raise-only, no-op writes) and the held
+  files text, with and without a slot.
 - It also covers the changelog's sizes, its shift/drop rules, and `linesAt` against the recorded
   history.
 - `codec_test.go` covers the file format and its compression steps, 1 to 3 nested Rows columns,
   truncated files, a decode fuzzer, the zero sums mask and constant columns
-  (`TestZeroSumsMaskAndConstantColumns`). `vectors_test.go` pins the bytes the browser decoder is
-  tested on (`testdata/frame_wire_vectors.json`).
+  (`TestZeroSumsMaskAndConstantColumns`), and the optional slot (`TestSlotIsOptional`).
+- genix-orm `db/dataframe_vectors_test.go` pins the bytes the browser decoder is tested on
+  (`testdata/frame_wire_vectors.json`): files with and without a slot, and colbin answers of both
+  storages. It lives in `db` because the answers are colbin messages and this module has no colbin.
 
 ## 12. The scylla backend
 

@@ -72,8 +72,8 @@ func (f *fakeExec[TableT, RecordT]) QueryFrame(_ db.FrameRequest) ([]db.FrameRow
 func (f *fakeExec[TableT, RecordT]) QueryFrameRows(_ db.FrameRequest) ([]dataframe.Row, *dataframe.Frame, error) {
 	return nil, nil, nil
 }
-func (f *fakeExec[TableT, RecordT]) QueryFrameChanged(_ db.FrameRequest, _, _ string) ([]byte, error) {
-	return nil, nil
+func (f *fakeExec[TableT, RecordT]) QueryFrameChanged(_ db.FrameRequest, _, _ string) (dataframe.ChangedFiles, error) {
+	return dataframe.ChangedFiles{}, nil
 }
 func (f *fakeExec[TableT, RecordT]) CompileTable(schema *TableT) db.Table {
 	return getOrCompileScyllaTable(schema)

@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/ivanjoz/genix-orm/dataframe"
+	"github.com/ivanjoz/genix-orm/db"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -77,6 +78,9 @@ func compileDataFrames(schema Schema, recordType reflect.Type, accessors map[str
 			specs[i].Sums = append(specs[i].Sums, frameColumnOf(column, declared.Name))
 		}
 		specs[i].LinesOf = meta.columnLinesOf(slices.Concat(specs[i].Keys, specs[i].Rows, specs[i].Sums))
+	}
+	if err := db.CheckFrameStorage(recordName, "dynamo", db.S3Frames); err != nil {
+		panic(err.Error())
 	}
 	frames, err := dataframe.Compile(recordName, uint64(resolveTableID(schema)), specs)
 	if err != nil {

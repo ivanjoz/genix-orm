@@ -10,8 +10,10 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 // DataFrame file codec: raw bytes, columnar.
 //
-//	u8        format version, bit 7 set when the file carries the zero sums mask
-//	u8        slot: the file's slot in the versions file (versions.go), 0 = none yet
+//	u8        format version, bit 7 set when the file carries the zero sums mask, bit 6 set
+//	          when a slot byte follows
+//	[u8       slot: the file's slot in the versions file (versions.go), 1..255. Only S3 frames
+//	          (db.S3Frames) have slots; a file without the byte reads as slot 0: none]
 //	uvarint   snapshot: the SUnixTime the file holds its frame at
 //	uvarint   row count n (no columns follow when n = 0)
 //	rows      the Rows columns, nested (below)
@@ -65,9 +67,11 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 const (
-	formatVersion = 4
+	formatVersion = 5
 	// zeroSumsMaskFlag marks, in the format byte, a file whose summed columns follow a zero sums mask.
 	zeroSumsMaskFlag = 0x80
+	// slotFlag marks, in the format byte, a file whose slot byte follows it.
+	slotFlag = 0x40
 	// MaxMaskedSums: the zero sums mask is one byte.
 	MaxMaskedSums = 8
 	// constantColumnDivisor, in the place of the divisor, says every residual of the column is 0.
@@ -83,7 +87,8 @@ const (
 var errCorrupt = errors.New("dataframe: frame file is truncated or corrupt")
 
 // File is a decoded frame file: the frame at Snapshot. Slot is the file's slot in the versions file,
-// kept by every rewrite (0 = no run created the file yet). Rows holds one column per Rows column of
+// kept by every rewrite (0 = none: no run created the file yet, or a table frame, which has no
+// versions file). Rows holds one column per Rows column of
 // the frame, all of one length: row i is (Rows[0][i], Rows[1][i]...), strictly ascending in that
 // order and >= 0. Each column of Sums is parallel to them. UsesZeroSumsMask writes the zero sums
 // mask (the frame's UseZeroSumsMask); a decoded file says whether it had one.
@@ -133,7 +138,13 @@ func appendFile(out []byte, file File, options codecOptions) []byte {
 	if file.UsesZeroSumsMask {
 		formatByte |= zeroSumsMaskFlag
 	}
-	out = append(out, formatByte, file.Slot)
+	if file.Slot != 0 {
+		formatByte |= slotFlag
+	}
+	out = append(out, formatByte)
+	if file.Slot != 0 {
+		out = append(out, file.Slot)
+	}
 	if options.scratch == nil {
 		options.scratch = new([]uint64)
 	}
@@ -463,12 +474,15 @@ func DecodeFile(content []byte, rowColumnCount, sumsCount int) (File, error) {
 	decoder := &byteDecoder{data: append(slices.Clip(content), make([]byte, decodePadding)...), end: len(content)}
 	formatByte, err := decoder.readByte()
 	usesZeroSumsMask := formatByte&zeroSumsMaskFlag != 0
-	if err != nil || formatByte&^zeroSumsMaskFlag != formatVersion || (usesZeroSumsMask && sumsCount > MaxMaskedSums) {
+	if err != nil || formatByte&^(zeroSumsMaskFlag|slotFlag) != formatVersion || (usesZeroSumsMask && sumsCount > MaxMaskedSums) {
 		return File{}, errCorrupt
 	}
-	slot, err := decoder.readByte()
-	if err != nil {
-		return File{}, err
+	var slot byte
+	if formatByte&slotFlag != 0 {
+		// A written slot is 1..255: 0 is the absent byte's value.
+		if slot, err = decoder.readByte(); err != nil || slot == 0 {
+			return File{}, errCorrupt
+		}
 	}
 	snapshot, err := decoder.readUvarint()
 	if err != nil {

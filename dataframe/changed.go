@@ -1,8 +1,6 @@
 package dataframe
 
 import (
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -31,22 +29,14 @@ import (
 // past S, before moving the snapshot) or is still among the records written after
 // it (whose Updated ≥ S). Nothing is missed.
 //
-// Wire (the HTTP body the client reads):
-//
-//	u8       wire version
-//	uvarint  generation length, generation bytes
-//	u8       Rows columns, u8 summed columns (Sums, then the count): what the files decode with
-//	uvarint  w: the frame's snapshot (the runs' "as of")
-//	uvarint  file count
-//	file*    uvarint key count, uvarint × keys, uvarint snapshot, u8 slot,
-//	         uvarint content length (0 = no rows), the file's bytes (codec.go)
+// Wire (the HTTP body the client reads): a ChangedFiles as a self-describing colbin message, which
+// genix-orm's db.FrameQuery.ExecChanged encodes. colbin writes no zero value, so a table frame's
+// files (slot 0) carry no slot.
 //
 // The held files travel in the query string, ParseHeldFiles:
 //
-//	<keys>.<snapshot>.<slot>,…    keys '_'-joined decimal, snapshot and slot decimal
+//	<keys>.<snapshot>[.<slot>],…    keys '_'-joined decimal, snapshot and slot decimal; no slot is 0
 // ─────────────────────────────────────────────────────────────────────────────
-
-const wireVersion = 1
 
 // HeldFile is a file a client holds: its Keys, and the snapshot and slot of its copy.
 type HeldFile struct {
@@ -55,22 +45,25 @@ type HeldFile struct {
 	Slot     uint8
 }
 
-// ChangedFile is a file the client must replace. A nil Content is a file without rows.
+// ChangedFile is a file the client must replace. A nil Content is a file without rows. Slot is 0 on a
+// table frame (no versions file).
 type ChangedFile struct {
-	Keys     []int64
-	Snapshot int64
-	Slot     uint8
-	Content  []byte
+	Keys     []int64 `cb:"1"`
+	Snapshot int64   `cb:"2"`
+	Slot     uint8   `cb:"3"`
+	Content  []byte  `cb:"4"`
 }
 
-// ChangedFiles is a ReadChanged answer: the generation the files are of, the frame's columns, its
-// snapshot w and the files to replace.
+// ChangedFiles is a ReadChanged answer: the generation the files are of, the frame's columns (what
+// the files decode with), its snapshot w and the files to replace. The generation is the build's on
+// an S3 frame and the aggregate table's shape (AggregateShape) on a table frame: either way, another
+// one than the client's drops every file it holds.
 type ChangedFiles struct {
-	Generation     string
-	RowColumnCount uint8
-	SumsCount      uint8
-	Snapshot       int64
-	Files          []ChangedFile
+	Generation     string        `cb:"1"`
+	RowColumnCount uint8         `cb:"2"`
+	SumsCount      uint8         `cb:"3"`
+	Snapshot       int64         `cb:"4"`
+	Files          []ChangedFile `cb:"5"`
 }
 
 // ReadChanged answers the selected files of one partition the client must replace (above).
@@ -196,102 +189,8 @@ func ReadChanged(table *Table, frame *Frame, backend Backend, store utils.FileSt
 	}
 }
 
-// AppendChangedFiles encodes an answer as the wire body (above).
-func AppendChangedFiles(out []byte, answer ChangedFiles) []byte {
-	out = append(out, wireVersion)
-	out = binary.AppendUvarint(out, uint64(len(answer.Generation)))
-	out = append(out, answer.Generation...)
-	out = append(out, answer.RowColumnCount, answer.SumsCount)
-	out = binary.AppendUvarint(out, uint64(answer.Snapshot))
-	out = binary.AppendUvarint(out, uint64(len(answer.Files)))
-	for _, file := range answer.Files {
-		out = binary.AppendUvarint(out, uint64(len(file.Keys)))
-		for _, key := range file.Keys {
-			out = binary.AppendUvarint(out, uint64(key))
-		}
-		out = binary.AppendUvarint(out, uint64(file.Snapshot))
-		out = append(out, file.Slot)
-		out = binary.AppendUvarint(out, uint64(len(file.Content)))
-		out = append(out, file.Content...)
-	}
-	return out
-}
-
-var errWireCorrupt = errors.New("dataframe: the changed-files body is truncated or corrupt")
-
-// DecodeChangedFiles reads a wire body written by AppendChangedFiles (the Go twin of the browser's
-// decoder, for tests and Go clients).
-func DecodeChangedFiles(content []byte) (ChangedFiles, error) {
-	decoder := &byteDecoder{data: content, end: len(content)}
-	version, err := decoder.readByte()
-	if err != nil || version != wireVersion {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	readBytes := func() ([]byte, error) {
-		length, err := decoder.readUvarint()
-		if err != nil || length > uint64(decoder.end-decoder.position) {
-			return nil, errWireCorrupt
-		}
-		decoder.position += int(length)
-		return content[decoder.position-int(length) : decoder.position], nil
-	}
-	generation, err := readBytes()
-	if err != nil {
-		return ChangedFiles{}, err
-	}
-	answer := ChangedFiles{Generation: string(generation)}
-	if answer.RowColumnCount, err = decoder.readByte(); err != nil {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	if answer.SumsCount, err = decoder.readByte(); err != nil {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	snapshot, err := decoder.readUvarint()
-	if err != nil {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	answer.Snapshot = int64(snapshot)
-	fileCount, err := decoder.readUvarint()
-	if err != nil || fileCount > uint64(len(content)) {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	for range fileCount {
-		keyCount, err := decoder.readUvarint()
-		if err != nil || keyCount > 3 {
-			return ChangedFiles{}, errWireCorrupt
-		}
-		file := ChangedFile{Keys: make([]int64, keyCount)}
-		for k := range file.Keys {
-			key, err := decoder.readUvarint()
-			if err != nil {
-				return ChangedFiles{}, errWireCorrupt
-			}
-			file.Keys[k] = int64(key)
-		}
-		fileSnapshot, err := decoder.readUvarint()
-		if err != nil {
-			return ChangedFiles{}, errWireCorrupt
-		}
-		file.Snapshot = int64(fileSnapshot)
-		if file.Slot, err = decoder.readByte(); err != nil {
-			return ChangedFiles{}, errWireCorrupt
-		}
-		if file.Content, err = readBytes(); err != nil {
-			return ChangedFiles{}, err
-		}
-		if len(file.Content) == 0 {
-			file.Content = nil
-		}
-		answer.Files = append(answer.Files, file)
-	}
-	if decoder.position != decoder.end {
-		return ChangedFiles{}, errWireCorrupt
-	}
-	return answer, nil
-}
-
-// ParseHeldFiles reads the held files of a query string ("<keys>.<snapshot>.<slot>,…", keys
-// '_'-joined). "" is none.
+// ParseHeldFiles reads the held files of a query string ("<keys>.<snapshot>[.<slot>],…", keys
+// '_'-joined; no slot is slot 0). "" is none.
 func ParseHeldFiles(text string) ([]HeldFile, error) {
 	if text == "" {
 		return nil, nil
@@ -299,8 +198,8 @@ func ParseHeldFiles(text string) ([]HeldFile, error) {
 	var held []HeldFile
 	for _, part := range strings.Split(text, ",") {
 		fields := strings.Split(part, ".")
-		if len(fields) != 3 {
-			return nil, fmt.Errorf("dataframe: held file %q is not <keys>.<snapshot>.<slot>", part)
+		if len(fields) != 2 && len(fields) != 3 {
+			return nil, fmt.Errorf("dataframe: held file %q is not <keys>.<snapshot>[.<slot>]", part)
 		}
 		heldFile := HeldFile{}
 		for _, keyText := range strings.Split(fields[0], "_") {
@@ -314,11 +213,14 @@ func ParseHeldFiles(text string) ([]HeldFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("dataframe: held file %q has a bad snapshot", part)
 		}
-		slot, err := strconv.ParseUint(fields[2], 10, 8)
-		if err != nil {
-			return nil, fmt.Errorf("dataframe: held file %q has a bad slot", part)
+		heldFile.Snapshot = snapshot
+		if len(fields) == 3 {
+			slot, err := strconv.ParseUint(fields[2], 10, 8)
+			if err != nil || slot == 0 {
+				return nil, fmt.Errorf("dataframe: held file %q has a bad slot", part)
+			}
+			heldFile.Slot = uint8(slot)
 		}
-		heldFile.Snapshot, heldFile.Slot = snapshot, uint8(slot)
 		held = append(held, heldFile)
 	}
 	return held, nil
@@ -332,7 +234,10 @@ func FormatHeldFiles(held []HeldFile) string {
 		for k, key := range heldFile.Keys {
 			keyTexts[k] = strconv.FormatInt(key, 10)
 		}
-		parts[i] = strings.Join(keyTexts, "_") + "." + strconv.FormatInt(heldFile.Snapshot, 10) + "." + strconv.Itoa(int(heldFile.Slot))
+		parts[i] = strings.Join(keyTexts, "_") + "." + strconv.FormatInt(heldFile.Snapshot, 10)
+		if heldFile.Slot != 0 {
+			parts[i] += "." + strconv.Itoa(int(heldFile.Slot))
+		}
 	}
 	return strings.Join(parts, ",")
 }

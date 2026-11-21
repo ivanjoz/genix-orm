@@ -196,7 +196,7 @@ func (frame *Frame) ChangedFilesOfPlan(plan ChangedFilesPlan, aggregateRows []Ag
 		token := keysToken(frame.FileKeysOf(row.Part, row.Keys))
 		file := fileByToken[token]
 		if file == nil {
-			file = &File{Snapshot: snapshot, Slot: 1, Rows: make([][]int64, len(frame.Rows)), Sums: make([][]int64, frame.SumsCount), UsesZeroSumsMask: frame.UsesZeroSumsMask}
+			file = &File{Snapshot: snapshot, Rows: make([][]int64, len(frame.Rows)), Sums: make([][]int64, frame.SumsCount), UsesZeroSumsMask: frame.UsesZeroSumsMask}
 			fileByToken[token] = file
 		}
 		for position, value := range row.RowValues {
@@ -220,14 +220,14 @@ func (frame *Frame) ChangedFilesOfPlan(plan ChangedFilesPlan, aggregateRows []Ag
 		if len(content) == 0 && !plan.isHeldToken[token] {
 			continue
 		}
-		changed := ChangedFile{Keys: fileKeys, Snapshot: snapshot, Slot: 1}
+		changed := ChangedFile{Keys: fileKeys, Snapshot: snapshot}
 		if len(content) > 0 {
 			changed.Content = content
 		}
 		answer.Files = append(answer.Files, changed)
 	}
 	for _, droppedKeys := range plan.Dropped {
-		answer.Files = append(answer.Files, ChangedFile{Keys: droppedKeys, Snapshot: snapshot, Slot: 1})
+		answer.Files = append(answer.Files, ChangedFile{Keys: droppedKeys, Snapshot: snapshot})
 	}
 	return answer, builtContents, nil
 }

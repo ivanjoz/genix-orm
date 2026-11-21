@@ -117,6 +117,9 @@ func configureDataFrames(scyllaTable *ScyllaTable, schema TableSchema, schemaStr
 		}
 		specs[i].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
+	if err := db.CheckFrameStorage(scyllaTable.Name, "scylla", db.S3Frames); err != nil {
+		fail("%v", err)
+	}
 	frames, err := dataframe.Compile(scyllaTable.Name, uint64(scyllaTable.ID), specs)
 	if err != nil {
 		fail("%v", err)
@@ -248,7 +251,7 @@ func (Exec[TableT, RecordT]) QueryFrameRows(request db.FrameRequest) ([]datafram
 	return readFrameRows(&scyllaTable, request)
 }
 
-func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	scyllaTable := MakeScyllaTable[RecordT, TableT]()
 	return readFrameChanged(&scyllaTable, request, heldGeneration, heldFiles)
 }
@@ -291,24 +294,24 @@ func readFrameRows(scyllaTable *ScyllaTable, request db.FrameRequest) ([]datafra
 	return rows, frame, err
 }
 
-func readFrameChanged(scyllaTable *ScyllaTable, request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func readFrameChanged(scyllaTable *ScyllaTable, request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	frame, selection, err := frameOfRequest(scyllaTable, request)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	held, err := dataframe.ParseHeldFiles(heldFiles)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	backend, err := newFrameBackend(scyllaTable)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	answer, err := dataframe.ReadChanged(backend.Table, frame, backend, cache.FileStore(), int64(request.Partition), selection, heldGeneration, held, backend.startedAt)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
-	return dataframe.AppendChangedFiles(nil, answer), nil
+	return answer, nil
 }
 
 // setFrameRowKey sets the frame's Keys and Rows columns of the key record at keyPointer. A frame

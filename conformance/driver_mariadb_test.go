@@ -19,6 +19,7 @@ const driverName = "mariadb"
 // connectDriver points the driver at GENIX_MARIADB_HOST / _PORT / _USER / _PASSWORD (default: the
 // load-test container, 127.0.0.1:3307, root / genix). The conformance keyspace is a MariaDB database.
 func connectDriver() error {
+	db.SetFrameStorage(db.TableFrames)
 	host := os.Getenv("GENIX_MARIADB_HOST")
 	if host == "" {
 		host = "127.0.0.1"

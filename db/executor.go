@@ -52,7 +52,7 @@ type Executor[TableT any, RecordT any] interface {
 	// QueryFrameRows reads the same rows as dataframe rows, with the frame (FrameQuery.ExecRows).
 	QueryFrameRows(request FrameRequest) ([]dataframe.Row, *dataframe.Frame, error)
 	// QueryFrameChanged answers a client keeping a DataFrame's raw files (FrameQuery.ExecChanged).
-	QueryFrameChanged(request FrameRequest, heldGeneration, heldFiles string) ([]byte, error)
+	QueryFrameChanged(request FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error)
 	// CompileTable turns the declared schema into this driver's compiled form.
 	CompileTable(schema *TableT) Table
 }

@@ -584,16 +584,14 @@ func (client *simClient) sync(t *testing.T, table *Table, frame *Frame, backend 
 	for _, file := range client.fileByKeys {
 		held = append(held, HeldFile{Keys: file.Keys, Snapshot: file.Snapshot, Slot: file.Slot})
 	}
-	// Through the wire, both ways, as the browser does.
+	// Through the query string, as the browser sends it. The answer's body is a colbin message, pinned
+	// by db's TestFrameWireVectors.
 	parsedHeld, err := ParseHeldFiles(FormatHeldFiles(held))
 	if err != nil {
 		t.Fatal(err)
 	}
 	answer, err := ReadChanged(table, frame, backend, store, client.partition, Selection{FromKey: 2025, ToKey: 2027}, client.generation, parsedHeld, timeOfSUnix(now))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if answer, err = DecodeChangedFiles(AppendChangedFiles(nil, answer)); err != nil {
 		t.Fatal(err)
 	}
 	if answer.Generation != client.generation {

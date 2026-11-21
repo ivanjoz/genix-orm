@@ -108,6 +108,9 @@ func configureDataFrames(table *PgTable, schema db.TableSchema, schemaStruct ref
 		}
 		specs[specIndex].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
+	if err := db.CheckFrameStorage(table.Name, "pgdriver", db.TableFrames); err != nil {
+		fail("%v", err)
+	}
 	frames, err := dataframe.Compile(table.Name, uint64(table.ID), specs)
 	if err != nil {
 		fail("%v", err)
@@ -423,21 +426,21 @@ func (table *PgTable) readFrameRows(request db.FrameRequest) ([]dataframe.Row, *
 	return frame.RowsOfAggregate(aggregateRows, selection), frame, nil
 }
 
-func (table *PgTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func (table *PgTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	frame, selection, err := table.frameOfRequest(request)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	held, err := dataframe.ParseHeldFiles(heldFiles)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	aggregateRows, err := table.readAggregateRows(frame, int64(request.Partition), selection)
 	if err != nil {
-		return nil, err
+		return dataframe.ChangedFiles{}, err
 	}
 	answer := frame.ChangedFilesOfAggregate(aggregateRows, selection, heldGeneration, held, utils.SUnixTimeOf(db.Now()))
-	return dataframe.AppendChangedFiles(nil, answer), nil
+	return answer, nil
 }
 
 // setFrameRowKey sets the frame's Keys, Rows and Part columns of the key record. A ToFrames frame

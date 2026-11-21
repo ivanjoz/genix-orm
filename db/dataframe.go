@@ -3,8 +3,52 @@ package db
 import (
 	"fmt"
 
+	"github.com/ivanjoz/colbin"
 	"github.com/ivanjoz/genix-orm/dataframe"
 )
+
+// FrameStorage is where the program's DataFrames live, declared once at boot with SetFrameStorage,
+// before the first table is compiled. Each driver keeps frames one way only, and refuses to compile a
+// table with DataFrames under another declaration (CheckFrameStorage):
+//
+//   - S3Frames (dynamo, scylla, obdriver): columnar files in the file store, compacted from the records'
+//     changelog. A client's copies are checked against the versions file, so each file carries a
+//     slot, and a rebuild writes a new generation folder (dataframe/DATAFRAMES.md).
+//   - TableFrames (mariadbdriver, pgdriver): an aggregate table kept exact in each write's transaction,
+//     with a moment per file (mariadb's file marks, postgres' rows). No versions file, no slots; the
+//     generation is the aggregate table's shape.
+type FrameStorage uint8
+
+const (
+	S3Frames FrameStorage = iota + 1
+	TableFrames
+)
+
+func (storage FrameStorage) String() string {
+	switch storage {
+	case S3Frames:
+		return "db.S3Frames"
+	case TableFrames:
+		return "db.TableFrames"
+	}
+	return "unset"
+}
+
+// frameStorage is written once at boot, before any table compiles: read without a lock.
+var frameStorage FrameStorage
+
+// SetFrameStorage declares where the program's DataFrames live (FrameStorage).
+func SetFrameStorage(storage FrameStorage) { frameStorage = storage }
+
+// CheckFrameStorage is what a driver calls when it compiles a table that declares DataFrames, with the
+// storage it keeps them in: an error unless the program declared that one.
+func CheckFrameStorage(tableName, driverName string, driverStorage FrameStorage) error {
+	if frameStorage == driverStorage {
+		return nil
+	}
+	return fmt.Errorf("db: table %q declares DataFrames and %s keeps them as %s, but the frame storage is %s: call db.SetFrameStorage(%s) at boot",
+		tableName, driverName, driverStorage, frameStorage, driverStorage)
+}
 
 // FrameFilter selects a Key of a DataFrame: Equals sets From = To.
 type FrameFilter struct {
@@ -106,10 +150,24 @@ func (query *FrameQuery[TableT, RecordT]) ExecRows() ([]dataframe.Row, *datafram
 }
 
 // ExecChanged answers a client (the browser) that keeps the raw files of the selection:
-// heldGeneration and heldFiles ("<keys>.<snapshot>.<slot>,…") describe its copies; the answer is the
+// heldGeneration and heldFiles ("<keys>.<snapshot>[.<slot>],…") describe its copies; the answer is the
 // wire body of the files it must replace, as current as the records (dataframe/changed.go).
 func (query *FrameQuery[TableT, RecordT]) ExecChanged(heldGeneration, heldFiles string) ([]byte, error) {
-	return query.executor.QueryFrameChanged(query.request, heldGeneration, heldFiles)
+	answer, err := query.executor.QueryFrameChanged(query.request, heldGeneration, heldFiles)
+	if err != nil {
+		return nil, err
+	}
+	return EncodeChangedFiles(answer)
+}
+
+// EncodeChangedFiles is the wire body of a ReadChanged answer: a self-describing colbin message, so the
+// browser decodes it with colbin's decoder (its file contents as Uint8Array) and no schema of its own.
+func EncodeChangedFiles(answer dataframe.ChangedFiles) ([]byte, error) {
+	body, err := colbin.AppendSelfDescribing(nil, answer)
+	if err != nil {
+		return nil, fmt.Errorf("db: encoding the changed files of a DataFrame: %w", err)
+	}
+	return body, nil
 }
 
 // FrameSelection turns a request's filters into the dataframe selection of a frame: an Equals or

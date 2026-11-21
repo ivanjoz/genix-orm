@@ -198,7 +198,7 @@ func (Exec[TableT, RecordT]) QueryFrameRows(request db.FrameRequest) ([]datafram
 	return compiledTableOf[TableT, RecordT]().readFrameRows(request)
 }
 
-func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
+func (Exec[TableT, RecordT]) QueryFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) (dataframe.ChangedFiles, error) {
 	return compiledTableOf[TableT, RecordT]().readFrameChanged(request, heldGeneration, heldFiles)
 }
 
