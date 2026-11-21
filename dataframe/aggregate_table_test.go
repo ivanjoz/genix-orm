@@ -52,18 +52,18 @@ func TestAggregateMatchesBruteForce(t *testing.T) {
 		recordID := random.IntN(200)
 		written := &aggregateTestRecord{Day: 20000 + random.Int32N(5), Client: random.Int32N(4), Product: random.Int32N(6),
 			Amount: random.Int64N(1000) - 300, Status: int8(random.IntN(4) % 3)}
-		deltas := map[int64][]int64{}
+		deltas := map[int64]map[int64][]int64{}
 		if stored := records[recordID]; stored != nil {
 			storedLines, _ := frame.linesOf(unsafe.Pointer(stored))
-			if err := frame.AddLines(deltas, storedLines, -1); err != nil {
+			if err := frame.AddLines(deltas, 0, storedLines, -1); err != nil {
 				t.Fatal(err)
 			}
 		}
 		writtenLines, _ := frame.linesOf(unsafe.Pointer(written))
-		if err := frame.AddLines(deltas, writtenLines, 1); err != nil {
+		if err := frame.AddLines(deltas, 0, writtenLines, 1); err != nil {
 			t.Fatal(err)
 		}
-		for _, delta := range SortedDeltas(deltas) {
+		for _, delta := range SortedDeltas(deltas[0]) {
 			row := table[delta.PackedKey]
 			if row.Sums == nil {
 				row = AggregateRow{PackedKey: delta.PackedKey, Sums: make([]int64, frame.SumsCount)}

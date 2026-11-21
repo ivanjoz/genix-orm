@@ -82,6 +82,12 @@ func compileDataFrames(schema Schema, recordType reflect.Type, accessors map[str
 	if err != nil {
 		panic(err.Error())
 	}
+	// A Part (frame:"part") lives in a SQL aggregate table's partition_id: dynamo's file frames have none.
+	for _, frame := range frames.Frames {
+		if frame.Part != nil {
+			panic(fmt.Sprintf("dynamo: %s frame %q declares a Part: only pgdriver and mariadbdriver keep it", recordName, frame.Name))
+		}
+	}
 	meta.frames = frames
 }
 

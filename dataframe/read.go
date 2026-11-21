@@ -24,9 +24,16 @@ const (
 type Selection struct {
 	FromKey, ToKey int64
 	PinnedKeys     []int64
+	// FromPart and ToPart are the inclusive range of the Part a frame with one reads; ignored otherwise.
+	FromPart, ToPart int64
 }
 
+// matches says whether a file's Keys are selected. A frame without Keys (it has a Part) selects by its
+// Part alone.
 func (selection Selection) matches(keys []int64) bool {
+	if len(keys) == 0 {
+		return true
+	}
 	return keys[0] >= selection.FromKey && keys[0] <= selection.ToKey && slices.Equal(keys[1:1+len(selection.PinnedKeys)], selection.PinnedKeys)
 }
 
@@ -37,11 +44,13 @@ func (selection Selection) matchesFile(frame *Frame, generation string, partitio
 }
 
 // Row is one row of a frame file: the file's Keys, its Rows values (Frame.Rows in order) and the sums
-// (Frame.Sums in order, then the record count when the frame counts records).
+// (Frame.Sums in order, then the record count when the frame counts records). Part is the row's Part
+// value on a frame with one (a UnixDay with UseWeekSpread).
 type Row struct {
 	Keys      []int64
 	RowValues []int64
 	Sums      []int64
+	Part      int64
 }
 
 // Read returns the selected rows of one partition, sorted by Keys then by RowValues, as the last

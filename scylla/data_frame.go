@@ -83,6 +83,9 @@ func configureDataFrames(scyllaTable *ScyllaTable, schema TableSchema, schemaStr
 	}
 	specs := make([]dataframe.Spec, len(schema.DataFrames))
 	for i, declared := range schema.DataFrames {
+		if declared.DerivedFrom != "" || declared.Derive != nil {
+			fail("frame %q is derived: only mariadbdriver keeps derived frames", declared.Name)
+		}
 		specs[i] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
 			UseZeroSumsMask: declared.UseZeroSumsMask, CompactOn: declared.CompactOn, Projection: declared.ToFrames}
 		if declared.ToFrames != nil {
@@ -117,6 +120,12 @@ func configureDataFrames(scyllaTable *ScyllaTable, schema TableSchema, schemaStr
 	frames, err := dataframe.Compile(scyllaTable.Name, uint64(scyllaTable.ID), specs)
 	if err != nil {
 		fail("%v", err)
+	}
+	// A Part lives in a SQL aggregate table's partition_id: the file frames have none.
+	for i, declared := range schema.DataFrames {
+		if declared.Part != nil || declared.UseInt64Part || declared.UseWeekSpread || frames.Frames[i].Part != nil {
+			fail("frame %q declares a Part, UseInt64Part or UseWeekSpread: only pgdriver and mariadbdriver keep them", declared.Name)
+		}
 	}
 
 	info := &dataFrameInfo{frames: frames, recordType: recordTyped.BaseStructType(), logTableName: scyllaTable.Name + "__dtf_log"}

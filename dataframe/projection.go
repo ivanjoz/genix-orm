@@ -3,6 +3,7 @@ package dataframe
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,9 +37,13 @@ type Projection struct {
 	Keys []Column
 	Rows []Column
 	Sums []Column
-	// fields are the frame struct's tagged fields in line order: Keys, Rows, then Sums.
-	fields  []projectedField
-	linesOf func(record unsafe.Pointer) ([]Line, error)
+	// Part is the field tagged frame:"part,<bits>", nil when none.
+	Part *Column
+	// fields are the frame struct's tagged fields in line order: Keys, Rows, Sums, then the Part.
+	fields []projectedField
+	// frameType is the frame struct: a derived frame names it as its source's.
+	frameType reflect.Type
+	linesOf   func(record unsafe.Pointer) ([]Line, error)
 	// newLineReader makes a lineReader that keeps its buffers from record to record (a rebuild's).
 	newLineReader func() lineReader
 }
@@ -57,49 +62,7 @@ type projectedField struct {
 // It panics on a frame struct it can't take, when the schema compiles.
 func ProjectionOf[R any, F any](method func(*R, []F) []F) *Projection {
 	frameType := reflect.TypeFor[F]()
-	projection := &Projection{}
-	if frameType.Kind() != reflect.Struct {
-		panic(fmt.Sprintf("dataframe: ToFrames must return a slice of structs, not of %v", frameType))
-	}
-	var keyFields, rowFields, sumFields []projectedField
-	for i := range frameType.NumField() {
-		field := frameType.Field(i)
-		// frame:"<role>" or frame:"<role>,<bits>": a Keys or Rows field may declare its packed-key width.
-		role, declaredBits, hasBits := strings.Cut(field.Tag.Get("frame"), ",")
-		if role == "" {
-			continue
-		}
-		kind := field.Type.Kind()
-		isFloat := kind == reflect.Float32 || kind == reflect.Float64
-		if !isFloat && !isIntegerKind(kind) {
-			panic(fmt.Sprintf("dataframe: %v field %s must be an integer or a float, not %v", frameType, field.Name, field.Type))
-		}
-		bits := IntegerKindBits(kind)
-		if hasBits {
-			parsedBits, err := strconv.Atoi(declaredBits)
-			if err != nil || parsedBits < 1 || parsedBits > MaxPackedKeyBits || role == "sum" {
-				panic(fmt.Sprintf(`dataframe: %v field %s has frame:%q: a key or row takes "<role>,<bits>", bits 1 to %d`, frameType, field.Name, field.Tag.Get("frame"), MaxPackedKeyBits))
-			}
-			bits = parsedBits
-		}
-		// The field position names the column in the frame's shape: moving a field rebuilds the frame.
-		column := Column{FieldName: field.Name, ColumnID: i + 1, IsFloat: isFloat, Bits: bits}
-		projected := projectedField{name: field.Name, offset: field.Offset, kind: kind}
-		switch role {
-		case "key":
-			projection.Keys, keyFields = append(projection.Keys, column), append(keyFields, projected)
-		case "row":
-			projection.Rows, rowFields = append(projection.Rows, column), append(rowFields, projected)
-		case "sum":
-			projection.Sums, sumFields = append(projection.Sums, column), append(sumFields, projected)
-		default:
-			panic(fmt.Sprintf(`dataframe: %v field %s has frame:%q: take "key", "row" or "sum"`, frameType, field.Name, role))
-		}
-	}
-	projection.fields = append(append(keyFields, rowFields...), sumFields...)
-	if len(keyFields) == 0 || len(rowFields) == 0 {
-		panic(fmt.Sprintf(`dataframe: %v needs a frame:"key" and a frame:"row" field`, frameType))
-	}
+	projection := projectionColumnsOf(frameType)
 
 	// readFrame reads one frame struct into line.
 	readFrame := func(framePointer unsafe.Pointer, line Line) error {
@@ -151,6 +114,59 @@ func ProjectionOf[R any, F any](method func(*R, []F) []F) *Projection {
 			}
 			return nil
 		}
+	}
+	return projection
+}
+
+// projectionColumnsOf reads a frame struct's tagged fields into a Projection's columns and fields,
+// without a method. It panics on a frame struct it can't take, when the schema compiles.
+func projectionColumnsOf(frameType reflect.Type) *Projection {
+	projection := &Projection{frameType: frameType}
+	if frameType.Kind() != reflect.Struct {
+		panic(fmt.Sprintf("dataframe: a frame must be a struct, not %v", frameType))
+	}
+	var keyFields, rowFields, sumFields, partFields []projectedField
+	for i := range frameType.NumField() {
+		field := frameType.Field(i)
+		// frame:"<role>" or frame:"<role>,<bits>": a Keys or Rows field may declare its packed-key width,
+		// the Part field its width in partition_id.
+		role, declaredBits, hasBits := strings.Cut(field.Tag.Get("frame"), ",")
+		if role == "" {
+			continue
+		}
+		kind := field.Type.Kind()
+		isFloat := kind == reflect.Float32 || kind == reflect.Float64
+		if !isFloat && !isIntegerKind(kind) {
+			panic(fmt.Sprintf("dataframe: %v field %s must be an integer or a float, not %v", frameType, field.Name, field.Type))
+		}
+		bits := IntegerKindBits(kind)
+		if hasBits {
+			parsedBits, err := strconv.Atoi(declaredBits)
+			if err != nil || parsedBits < 1 || parsedBits > MaxPackedKeyBits || role == "sum" {
+				panic(fmt.Sprintf(`dataframe: %v field %s has frame:%q: a key, row or part takes "<role>,<bits>", bits 1 to %d`, frameType, field.Name, field.Tag.Get("frame"), MaxPackedKeyBits))
+			}
+			bits = parsedBits
+		}
+		// The field position names the column in the frame's shape: moving a field rebuilds the frame.
+		column := Column{FieldName: field.Name, ColumnID: i + 1, IsFloat: isFloat, Bits: bits, Kind: kind}
+		projected := projectedField{name: field.Name, offset: field.Offset, kind: kind}
+		switch role {
+		case "key":
+			projection.Keys, keyFields = append(projection.Keys, column), append(keyFields, projected)
+		case "row":
+			projection.Rows, rowFields = append(projection.Rows, column), append(rowFields, projected)
+		case "sum":
+			projection.Sums, sumFields = append(projection.Sums, column), append(sumFields, projected)
+		case "part":
+			projection.Part, partFields = &column, append(partFields, projected)
+		default:
+			panic(fmt.Sprintf(`dataframe: %v field %s has frame:%q: take "key", "row", "sum" or "part"`, frameType, field.Name, role))
+		}
+	}
+	projection.fields = slices.Concat(keyFields, rowFields, sumFields, partFields)
+	// A frame with a Part may have no Keys: the Part leads its files' keys (ChangedFilesOfAggregate).
+	if (len(keyFields) == 0 && len(partFields) == 0) || len(rowFields) == 0 || len(partFields) > 1 {
+		panic(fmt.Sprintf(`dataframe: %v needs a frame:"key" or a frame:"part" field, a frame:"row" field, and takes at most one frame:"part"`, frameType))
 	}
 	return projection
 }
@@ -216,4 +232,32 @@ func (field projectedField) read(framePointer unsafe.Pointer) (int64, error) {
 		return 0, fmt.Errorf("field %s holds %v, outside what a frame keeps (±1.1e12, 6 decimals)", field.name, floatValue)
 	}
 	return scaled, nil
+}
+
+// write sets the field in the struct at framePointer from a line's value, read's inverse: a float
+// field takes value / FloatScale.
+func (field projectedField) write(framePointer unsafe.Pointer, value int64) {
+	pointer := unsafe.Add(framePointer, field.offset)
+	switch field.kind {
+	case reflect.Int:
+		*(*int)(pointer) = int(value)
+	case reflect.Int8:
+		*(*int8)(pointer) = int8(value)
+	case reflect.Int16:
+		*(*int16)(pointer) = int16(value)
+	case reflect.Int32:
+		*(*int32)(pointer) = int32(value)
+	case reflect.Int64:
+		*(*int64)(pointer) = value
+	case reflect.Uint8:
+		*(*uint8)(pointer) = uint8(value)
+	case reflect.Uint16:
+		*(*uint16)(pointer) = uint16(value)
+	case reflect.Uint32:
+		*(*uint32)(pointer) = uint32(value)
+	case reflect.Float32:
+		*(*float32)(pointer) = float32(float64(value) / FloatScale)
+	case reflect.Float64:
+		*(*float64)(pointer) = float64(value) / FloatScale
+	}
 }

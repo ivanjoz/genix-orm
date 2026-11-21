@@ -146,6 +146,10 @@ func mapTableObjects(table *MariaTable) (tableSpec, []tableSpec, []elementIndex,
 	}
 	if table.dataFrames != nil {
 		sideTables = append(sideTables, table.dataFrames.aggregateTables...)
+		sideTables = append(sideTables, table.dataFrames.fileMarkTables...)
+		for _, frame := range table.dataFrames.cachedFrames() {
+			sideTables = append(sideTables, table.dataFrames.fileCacheTables[frame.Name])
+		}
 	}
 	return mainTable, sideTables, elementIndexes, elementTables
 }

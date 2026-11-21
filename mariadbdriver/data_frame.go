@@ -1,9 +1,11 @@
 package mariadbdriver
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,14 +19,27 @@ import (
 // DataFrames as SQL aggregate tables (dataframe/aggregate_table.go). Each frame of a table is one table
 // `<table>__agg_<frame>`:
 //
-//	partition_id INTEGER, packed_key BIGINT, one BIGINT per summed column, updated INTEGER
+//	partition_id INTEGER, packed_key BIGINT, one INT/BIGINT per summed column (7 with a week spread)
 //	PRIMARY KEY (partition_id, packed_key)
 //
-// The write path keeps it exact in the record's transaction (writeFrameAggregates): the lines the
-// stored record gave go out, the lines the written one gives come in, one upsert per touched row, in
-// packed-key order. A read is a range scan of it. Deploy rebuilds a table whose frame changed shape
-// (deployFrameAggregates), from the records, and records the shape in `_frame_shapes`. Same layout and
-// write path as pgdriver/data_frame.go.
+// and its file marks `<table>__agg_<frame>__files` (dataframe/file_marks.go), the moment each file
+// last changed:
+//
+//	partition_id INTEGER (the table partition), part BIGINT, file_key BIGINT, updated INTEGER
+//	PRIMARY KEY (partition_id, part, file_key)
+//
+// A frame with UseFileCache, stored or derived (dataframe/derived.go), also has its file cache
+// `<table>__agg_<frame>__files_cache`: per file, the file as a ReadChanged last encoded it and the
+// `updated` of the mark it was built at. A derived frame has no aggregate table nor marks: it reads
+// its source's.
+//
+// The write path keeps both exact in the record's transaction (writeFrameAggregates): the lines the
+// stored record gave go out, the lines the written one gives come in, one upsert per touched row in
+// packed-key order, a row whose sums net to zero deleted, and the touched files marked. ReadChanged
+// reads the marks of its range first and the aggregate rows of the files to send only
+// (readFrameChanged). Deploy rebuilds a table whose frame changed shape (deployFrameAggregates), from
+// the records, and records the shape in `_frame_shapes`. pgdriver keeps an `updated` per aggregate row
+// instead of file marks.
 
 // dataFrameInfo is a table's compiled DataFrames.
 type dataFrameInfo struct {
@@ -39,6 +54,20 @@ type dataFrameInfo struct {
 	hasToFrames bool
 	// aggregateTables are the frames' aggregate tables, by frame index.
 	aggregateTables []tableSpec
+	// fileMarkTables are the frames' file marks tables, by frame index.
+	fileMarkTables []tableSpec
+	// fileCacheTables are the file caches of the frames with UseFileCache, stored or derived, by frame
+	// name, in declaration order.
+	fileCacheTables map[string]tableSpec
+}
+
+// storedFrameOf is the stored frame whose aggregate table and marks a frame reads: a derived frame's
+// source, the frame itself otherwise.
+func storedFrameOf(frame *dataframe.Frame) *dataframe.Frame {
+	if frame.Source != nil {
+		return frame.Source
+	}
+	return frame
 }
 
 // configureDataFrames validates a table's DataFrames and compiles them. Schema mistakes panic when
@@ -72,8 +101,11 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 	specs := make([]dataframe.Spec, len(schema.DataFrames))
 	for specIndex, declared := range schema.DataFrames {
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
-			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames}
-		if declared.ToFrames != nil {
+			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames,
+			UseInt64Part: declared.UseInt64Part, UseWeekSpread: declared.UseWeekSpread, UseFileCache: declared.UseFileCache,
+			DerivedFrom: declared.DerivedFrom, Derivation: declared.Derive}
+		// A derived frame takes its columns from its Derive struct and its source.
+		if declared.ToFrames != nil || declared.DerivedFrom != "" || declared.Derive != nil {
 			continue
 		}
 		var lineColumns []db.IColInfo
@@ -89,8 +121,9 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 			}
 			lineColumns = append(lineColumns, column)
 			// The column's position names it in the frames' shape; its integer type sizes its packed-key width.
+			fieldKind := column.GetInfo().Field.Type.Kind()
 			return dataframe.Column{FieldName: column.GetName(), ColumnID: int(column.GetInfo().Idx), IsFloat: isFloat,
-				Bits: dataframe.IntegerKindBits(column.GetInfo().Field.Type.Kind())}
+				Bits: dataframe.IntegerKindBits(fieldKind), Kind: fieldKind}
 		}
 		for _, column := range declared.Keys {
 			specs[specIndex].Keys = append(specs[specIndex].Keys, frameColumnOf(column))
@@ -101,13 +134,18 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 		for _, column := range declared.Sums {
 			specs[specIndex].Sums = append(specs[specIndex].Sums, frameColumnOf(column))
 		}
+		// The Part goes last in the line, after the Sums.
+		if declared.Part != nil {
+			partColumn := frameColumnOf(declared.Part)
+			specs[specIndex].Part = &partColumn
+		}
 		specs[specIndex].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
 	frames, err := dataframe.Compile(table.Name, uint64(table.ID), specs)
 	if err != nil {
 		fail("%v", err)
 	}
-	info := &dataFrameInfo{frames: frames, recordType: recordTyped.BaseStructType(),
+	info := &dataFrameInfo{frames: frames, recordType: recordTyped.BaseStructType(), fileCacheTables: map[string]tableSpec{},
 		hasToFrames: slices.ContainsFunc(schema.DataFrames, func(declared db.DataFrame) bool { return declared.ToFrames != nil })}
 	for frameIndex := range frames.Frames {
 		frame := &frames.Frames[frameIndex]
@@ -115,6 +153,10 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 			fail("%v", err)
 		}
 		info.aggregateTables = append(info.aggregateTables, aggregateTableSpec(table.Namespace, table.Name, frame))
+		info.fileMarkTables = append(info.fileMarkTables, fileMarksTableSpec(table.Namespace, table.Name, frame))
+	}
+	for _, frame := range info.cachedFrames() {
+		info.fileCacheTables[frame.Name] = fileCacheTableSpec(table.Namespace, table.Name, frame)
 	}
 	for _, column := range table.ColumnsMap {
 		if !column.GetInfo().IsVirtual && column.GetInfo().Field != nil {
@@ -184,27 +226,89 @@ func (info *dataFrameInfo) cloneRecord(source unsafe.Pointer) unsafe.Pointer {
 /* The aggregate tables */
 
 // aggregateTableSpec is a frame's aggregate table: a column per summed value, named after its frame
-// struct field (record_count for the count).
+// struct field (record_count for the count), INT for an int32 field and BIGINT otherwise. partition_id
+// is a BIGINT with UseInt64Part. The 7 day columns of a week spread are nullable: a day nothing moved
+// on stays NULL, which costs a bit of the row's null bitmap and no bytes. No moment: the file marks
+// keep it per file.
 func aggregateTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
-	columns := []columnSpec{{"partition_id", "INT", true}, {"packed_key", "BIGINT", true}}
-	for _, sumColumnName := range aggregateSumColumns(frame) {
-		columns = append(columns, columnSpec{sumColumnName, "BIGINT", true})
+	partitionType := "INT"
+	if frame.UsesInt64Part {
+		partitionType = "BIGINT"
 	}
-	columns = append(columns, columnSpec{"updated", "INT", true})
+	columns := []columnSpec{{"partition_id", partitionType, true}, {"packed_key", "BIGINT", true}}
+	for storedPosition, sumColumnName := range aggregateSumColumns(frame) {
+		sumType := "BIGINT"
+		if frame.StoredSumIsInt32(storedPosition) {
+			sumType = "INT"
+		}
+		columns = append(columns, columnSpec{sumColumnName, sumType, !frame.UsesWeekSpread})
+	}
 	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_")),
 		columns: columns, primaryKey: []string{"partition_id", "packed_key"}}
 }
 
-// aggregateSumColumns names the summed columns of a frame's aggregate table, in its sums' order.
+// fileMarksTableSpec is a frame's file marks table: per table partition, Part value (0 without a Part)
+// and file key (the packed Keys, 0 without Keys), the SUnixTime the file last changed. Its layout
+// never depends on the frame, so deploy homologates it as any side table.
+func fileMarksTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
+	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_") + "__files"),
+		columns:    []columnSpec{{"partition_id", "INT", true}, {"part", "BIGINT", true}, {"file_key", "BIGINT", true}, {"updated", "INT", true}},
+		primaryKey: []string{"partition_id", "part", "file_key"}}
+}
+
+// fileCacheTableSpec is the file cache of a frame with UseFileCache: per file of its marks (a derived
+// frame's are its source's), `data` the file as a ReadChanged last encoded it (empty: no rows) and
+// `built_updated` the mark's `updated` it was built at; the cache is current while they are equal.
+// Apart from the marks, so a write marking a file never touches the cache rows, and a derived frame
+// caches its own files over its source's marks. InnoDB, as every table: MariaDB cannot drop the redo
+// log of one table.
+func fileCacheTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
+	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_") + "__files_cache"),
+		columns: []columnSpec{{"partition_id", "INT", true}, {"part", "BIGINT", true}, {"file_key", "BIGINT", true},
+			{"built_updated", "INT", true}, {"data", "LONGBLOB", true}},
+		primaryKey: []string{"partition_id", "part", "file_key"}}
+}
+
+// cachedFrames are the frames with UseFileCache, stored then derived, in declaration order.
+func (info *dataFrameInfo) cachedFrames() []*dataframe.Frame {
+	cached := []*dataframe.Frame{}
+	for _, frames := range [][]dataframe.Frame{info.frames.Frames, info.frames.DerivedFrames} {
+		for frameIndex := range frames {
+			if frames[frameIndex].UsesFileCache {
+				cached = append(cached, &frames[frameIndex])
+			}
+		}
+	}
+	return cached
+}
+
+// aggregateSumColumns names the summed columns of a frame's aggregate table, in its stored sums' order:
+// with a week spread each one 7 times, <name>_1 (Monday) … <name>_7 (Sunday).
 func aggregateSumColumns(frame *dataframe.Frame) []string {
-	names := make([]string, 0, frame.SumsCount)
+	baseNames := make([]string, 0, frame.SumsCount)
 	for _, sumColumn := range frame.Sums {
-		names = append(names, db.ToSnakeCase(sumColumn.FieldName))
+		baseNames = append(baseNames, db.ToSnakeCase(sumColumn.FieldName))
 	}
 	if frame.CountsRecords {
-		names = append(names, "record_count")
+		baseNames = append(baseNames, "record_count")
+	}
+	if !frame.UsesWeekSpread {
+		return baseNames
+	}
+	names := make([]string, 0, frame.StoredSumsCount())
+	for _, baseName := range baseNames {
+		for day := 1; day <= dataframe.WeekSpreadDays; day++ {
+			names = append(names, fmt.Sprintf("%s_%d", baseName, day))
+		}
 	}
 	return names
+}
+
+// aggregateTableShape is the layout deploy records for an aggregate table: the frame's AggregateShape,
+// marked by the file marks layout (no `updated` column, emptied rows deleted), so a table built with
+// pgdriver's layout is rebuilt and its marks written.
+func aggregateTableShape(frame *dataframe.Frame) string {
+	return frame.AggregateShape() + "-file-marks"
 }
 
 // writeFrameAggregates moves the aggregate rows a chunk changes, in its transaction: for every record,
@@ -224,7 +328,7 @@ func (table *MariaTable) writeFrameAggregates(transaction *writeTransaction, pha
 		lastIndexByKey[keyToken] = len(recordIndexes)
 		recordIndexes = append(recordIndexes, recordIndex)
 	}
-	// deltas[frame][partition][packed key] are the sums each touched row moves by.
+	// deltas[frame][partition_id][packed key] are the sums each touched row moves by.
 	deltas := make([]map[int64]map[int64][]int64, len(info.frames.Frames))
 	for frameIndex := range deltas {
 		deltas[frameIndex] = map[int64]map[int64][]int64{}
@@ -250,22 +354,26 @@ func (table *MariaTable) writeFrameAggregates(transaction *writeTransaction, pha
 		}
 		for frameIndex := range info.frames.Frames {
 			frame := &info.frames.Frames[frameIndex]
-			if deltas[frameIndex][partition] == nil {
-				deltas[frameIndex][partition] = map[int64][]int64{}
-			}
 			if isStored {
-				if err := frame.AddLines(deltas[frameIndex][partition], storedLines[frameIndex], -1); err != nil {
+				if err := frame.AddLines(deltas[frameIndex], partition, storedLines[frameIndex], -1); err != nil {
 					return fmt.Errorf("table %q: %w", table.Name, err)
 				}
 			}
-			if err := frame.AddLines(deltas[frameIndex][partition], writtenLines[frameIndex], 1); err != nil {
+			if err := frame.AddLines(deltas[frameIndex], partition, writtenLines[frameIndex], 1); err != nil {
 				return fmt.Errorf("table %q: %w", table.Name, err)
 			}
 		}
 	}
 	updated := db.ManagedUnixTime()
 	for frameIndex := range info.frames.Frames {
-		if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex], updated); err != nil {
+		if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex]); err != nil {
+			return err
+		}
+		if err := table.deleteEmptiedAggregateRows(transaction, frameIndex, deltas[frameIndex]); err != nil {
+			return err
+		}
+		touchedFiles := info.frames.Frames[frameIndex].TouchedFiles(deltas[frameIndex])
+		if err := table.markTouchedFiles(transaction, frameIndex, touchedFiles, updated); err != nil {
 			return err
 		}
 	}
@@ -274,7 +382,7 @@ func (table *MariaTable) writeFrameAggregates(transaction *writeTransaction, pha
 
 // upsertAggregateRows adds sums to a frame's aggregate rows, by partition then packed key: two writes
 // of one partition lock their shared rows in the same order and never deadlock on them.
-func (table *MariaTable) upsertAggregateRows(transaction *writeTransaction, frameIndex int, deltasByPartition map[int64]map[int64][]int64, updated int32) error {
+func (table *MariaTable) upsertAggregateRows(transaction *writeTransaction, frameIndex int, deltasByPartition map[int64]map[int64][]int64) error {
 	frame := &table.dataFrames.frames.Frames[frameIndex]
 	sumColumns := aggregateSumColumns(frame)
 	partitions := make([]int64, 0, len(deltasByPartition))
@@ -287,26 +395,153 @@ func (table *MariaTable) upsertAggregateRows(transaction *writeTransaction, fram
 		for _, delta := range dataframe.SortedDeltas(deltasByPartition[partition]) {
 			args = append(args, partition, delta.PackedKey)
 			for _, sum := range delta.Sums {
-				args = append(args, sum)
+				// A week spread's day that doesn't move is NULL: a new row leaves it NULL, a stored one keeps it.
+				if sum == 0 && frame.UsesWeekSpread {
+					args = append(args, nil)
+				} else {
+					args = append(args, sum)
+				}
 			}
-			args = append(args, updated)
 			rowCount++
 		}
 	}
 	if rowCount == 0 {
 		return nil
 	}
-	assignments := make([]string, 0, len(sumColumns)+1)
+	assignments := make([]string, 0, len(sumColumns))
 	for _, sumColumn := range sumColumns {
-		assignments = append(assignments, fmt.Sprintf("%s = %s + VALUES(%s)", quoteName(sumColumn), quoteName(sumColumn), quoteName(sumColumn)))
+		column := quoteName(sumColumn)
+		assignment := fmt.Sprintf("%s = %s + VALUES(%s)", column, column, column)
+		if frame.UsesWeekSpread {
+			// Both set: their sum; one NULL: the other. A day that nets to zero goes back to NULL.
+			assignment = fmt.Sprintf("%s = NULLIF(COALESCE(%s + VALUES(%s), %s, VALUES(%s)), 0)", column, column, column, column, column)
+		}
+		assignments = append(assignments, assignment)
 	}
-	assignments = append(assignments, "`updated` = VALUES(`updated`)")
-	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?, ", len(sumColumns)+3), ", ") + ")"
-	statement := fmt.Sprintf("INSERT INTO %s (`partition_id`, `packed_key`, %s, `updated`) VALUES %s ON DUPLICATE KEY UPDATE %s",
+	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?, ", 2+len(sumColumns)), ", ") + ")"
+	statement := fmt.Sprintf("INSERT INTO %s (`partition_id`, `packed_key`, %s) VALUES %s ON DUPLICATE KEY UPDATE %s",
 		table.dataFrames.aggregateTables[frameIndex].qualifiedName(), quotedNames(sumColumns),
 		strings.TrimSuffix(strings.Repeat(rowPlaceholders+", ", rowCount), ", "), strings.Join(assignments, ", "))
 	if err := transaction.queue(statement, args...); err != nil {
 		return fmt.Errorf("table %q frame %q: writing its aggregate rows: %w", table.Name, frame.Name, err)
+	}
+	return nil
+}
+
+// deleteEmptiedAggregateRows deletes the rows the deltas touched whose sums net to zero (every day NULL
+// with a week spread). Their file's mark tells a client holding it that the file changed, so an
+// emptied row is not kept. Queued with the upsert, it costs no round trip.
+func (table *MariaTable) deleteEmptiedAggregateRows(transaction *writeTransaction, frameIndex int, deltasByPartition map[int64]map[int64][]int64) error {
+	frame := &table.dataFrames.frames.Frames[frameIndex]
+	touchedConditions, args := []string{}, []any{}
+	for _, partition := range slices.Sorted(maps.Keys(deltasByPartition)) {
+		packedKeys := []any{}
+		for _, delta := range dataframe.SortedDeltas(deltasByPartition[partition]) {
+			packedKeys = append(packedKeys, delta.PackedKey)
+		}
+		if len(packedKeys) > 0 {
+			touchedConditions = append(touchedConditions, "(`partition_id` = ? AND `packed_key` IN ("+strings.TrimSuffix(strings.Repeat("?, ", len(packedKeys)), ", ")+"))")
+			args = append(append(args, partition), packedKeys...)
+		}
+	}
+	if len(touchedConditions) == 0 {
+		return nil
+	}
+	emptiedConditions := []string{}
+	for _, sumColumn := range aggregateSumColumns(frame) {
+		if frame.UsesWeekSpread {
+			emptiedConditions = append(emptiedConditions, quoteName(sumColumn)+" IS NULL")
+		} else {
+			emptiedConditions = append(emptiedConditions, quoteName(sumColumn)+" = 0")
+		}
+	}
+	statement := fmt.Sprintf("DELETE FROM %s WHERE (%s) AND %s", table.dataFrames.aggregateTables[frameIndex].qualifiedName(),
+		strings.Join(touchedConditions, " OR "), strings.Join(emptiedConditions, " AND "))
+	if err := transaction.queue(statement, args...); err != nil {
+		return fmt.Errorf("table %q frame %q: deleting its emptied aggregate rows: %w", table.Name, frame.Name, err)
+	}
+	return nil
+}
+
+// maxFileMarksPerStatement bounds the files one statement on a file marks table names.
+const maxFileMarksPerStatement = 500
+
+// fileMarkCondition is the WHERE of a set of files of a marks or file cache table, by primary key, its
+// columns qualified by tableAlias when not empty.
+func fileMarkCondition(tableAlias string, files []dataframe.FileMark) (string, []any) {
+	prefix := ""
+	if tableAlias != "" {
+		prefix = tableAlias + "."
+	}
+	fileCondition := "(" + prefix + "`partition_id` = ? AND " + prefix + "`part` = ? AND " + prefix + "`file_key` = ?)"
+	conditions, args := make([]string, len(files)), make([]any, 0, len(files)*3)
+	for position, file := range files {
+		conditions[position] = fileCondition
+		args = append(args, file.Partition, file.Part, file.FileKey)
+	}
+	return "(" + strings.Join(conditions, " OR ") + ")", args
+}
+
+// markTouchedFiles stamps the files a write moved with its moment, in file order, so two writes mark
+// their shared files in the same order. Every sale of a company and day marks one row, so the marks
+// are read first, without a lock (read committed): a mark already at the moment is left alone, a
+// stale one moves by UPDATE … WHERE updated < ? (under read committed a semi-consistent read: it skips,
+// without waiting, a row another writer stamped to the moment and committed), and a missing one is
+// inserted. The read costs the write one round trip.
+func (table *MariaTable) markTouchedFiles(transaction *writeTransaction, frameIndex int, files []dataframe.FileMark, updated int32) error {
+	marksTable := table.dataFrames.fileMarkTables[frameIndex].qualifiedName()
+	for chunkStart := 0; chunkStart < len(files); chunkStart += maxFileMarksPerStatement {
+		chunk := files[chunkStart:min(chunkStart+maxFileMarksPerStatement, len(files))]
+		condition, args := fileMarkCondition("", chunk)
+		rows, err := transaction.QueryContext(transaction.ctx, "SELECT `partition_id`, `part`, `file_key`, `updated` FROM "+marksTable+" WHERE "+condition, args...)
+		if err != nil {
+			return fmt.Errorf("%s: reading the file marks: %w", marksTable, err)
+		}
+		storedUpdated := map[dataframe.FileMark]int64{}
+		for rows.Next() {
+			var stored dataframe.FileMark
+			var storedMoment int64
+			if err := rows.Scan(&stored.Partition, &stored.Part, &stored.FileKey, &storedMoment); err != nil {
+				rows.Close()
+				return err
+			}
+			storedUpdated[stored] = storedMoment
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		missingFiles, staleFiles := []dataframe.FileMark{}, []dataframe.FileMark{}
+		for _, file := range chunk {
+			storedMoment, isStored := storedUpdated[file]
+			switch {
+			case !isStored:
+				missingFiles = append(missingFiles, file)
+			case storedMoment < int64(updated):
+				staleFiles = append(staleFiles, file)
+			}
+		}
+		if len(missingFiles) > 0 {
+			insertArgs := make([]any, 0, len(missingFiles)*4)
+			for _, file := range missingFiles {
+				insertArgs = append(insertArgs, file.Partition, file.Part, file.FileKey, updated)
+			}
+			// Another write may insert it first: then the later moment wins.
+			statement := "INSERT INTO " + marksTable + " (`partition_id`, `part`, `file_key`, `updated`) VALUES " +
+				strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(missingFiles)), ", ") +
+				" ON DUPLICATE KEY UPDATE `updated` = GREATEST(`updated`, VALUES(`updated`))"
+			if err := transaction.queue(statement, insertArgs...); err != nil {
+				return fmt.Errorf("%s: inserting %d file mark(s): %w", marksTable, len(missingFiles), err)
+			}
+		}
+		if len(staleFiles) > 0 {
+			staleCondition, staleArgs := fileMarkCondition("", staleFiles)
+			statement := "UPDATE " + marksTable + " SET `updated` = ? WHERE `updated` < ? AND " + staleCondition
+			if err := transaction.queue(statement, append([]any{updated, updated}, staleArgs...)...); err != nil {
+				return fmt.Errorf("%s: updating %d file mark(s): %w", marksTable, len(staleFiles), err)
+			}
+		}
 	}
 	return nil
 }
@@ -320,6 +555,10 @@ func (table *MariaTable) frameOfRequest(request db.FrameRequest) (*dataframe.Fra
 	}
 	frame := table.dataFrames.frames.FrameNamed(request.Frame)
 	if request.Selection != nil {
+		// FrameSQL declares a frame's Part as its first key: its selection names the Part range first.
+		if frame.Part != nil {
+			return frame, frame.SelectionOfLeadingPart(*request.Selection), nil
+		}
 		return frame, *request.Selection, nil
 	}
 	filters := request.Filters
@@ -337,16 +576,53 @@ func (table *MariaTable) frameOfRequest(request db.FrameRequest) (*dataframe.Fra
 	return frame, selection, err
 }
 
-// readAggregateRows reads the aggregate rows of a selection's packed-key range, ascending.
+// readAggregateRows reads the aggregate rows of a table partition in a selection's partition_id and
+// packed-key ranges, ascending.
 func (table *MariaTable) readAggregateRows(frame *dataframe.Frame, partition int64, selection dataframe.Selection) ([]dataframe.AggregateRow, error) {
+	fromPartition, toPartition := frame.PartitionRange(partition, selection)
+	fromKey, toKey := frame.PackedKeyRange(selection)
+	return table.readAggregateRowsWhere(frame, "`partition_id` BETWEEN ? AND ? AND `packed_key` BETWEEN ? AND ?",
+		[]any{fromPartition, toPartition, fromKey, toKey})
+}
+
+// readAggregateRanges reads the aggregate rows of the given ranges (AggregateRangesOf, ascending and
+// disjoint), ascending: a statement per chunk of ranges, each a primary-key range. No range, no read.
+func (table *MariaTable) readAggregateRanges(frame *dataframe.Frame, ranges []dataframe.AggregateRange) ([]dataframe.AggregateRow, error) {
+	aggregateRows := []dataframe.AggregateRow{}
+	for chunkStart := 0; chunkStart < len(ranges); chunkStart += maxFileMarksPerStatement {
+		chunk := ranges[chunkStart:min(chunkStart+maxFileMarksPerStatement, len(ranges))]
+		conditions, args := make([]string, len(chunk)), make([]any, 0, len(chunk)*3)
+		for position, aggregateRange := range chunk {
+			conditions[position] = "(`partition_id` = ? AND `packed_key` BETWEEN ? AND ?)"
+			args = append(args, aggregateRange.Partition, aggregateRange.FromKey, aggregateRange.ToKey)
+		}
+		chunkRows, err := table.readAggregateRowsWhere(frame, strings.Join(conditions, " OR "), args)
+		if err != nil {
+			return nil, err
+		}
+		aggregateRows = append(aggregateRows, chunkRows...)
+	}
+	return aggregateRows, nil
+}
+
+// readAggregateRowsWhere reads the aggregate rows a WHERE selects, ascending. A week spread's NULL
+// days read as 0.
+func (table *MariaTable) readAggregateRowsWhere(frame *dataframe.Frame, where string, args []any) ([]dataframe.AggregateRow, error) {
 	pool, err := sharedConnection()
 	if err != nil {
 		return nil, err
 	}
 	sumColumns := aggregateSumColumns(frame)
-	fromKey, toKey := frame.PackedKeyRange(selection)
-	rows, err := pool.QueryContext(context.Background(), fmt.Sprintf("SELECT `packed_key`, %s, `updated` FROM %s WHERE `partition_id` = ? AND `packed_key` BETWEEN ? AND ? ORDER BY `packed_key`",
-		quotedNames(sumColumns), table.dataFrames.aggregateTables[frame.Index].qualifiedName()), partition, fromKey, toKey)
+	selectedSums := quotedNames(sumColumns)
+	if frame.UsesWeekSpread {
+		coalescedSums := make([]string, len(sumColumns))
+		for position, sumColumn := range sumColumns {
+			coalescedSums[position] = "COALESCE(" + quoteName(sumColumn) + ", 0)"
+		}
+		selectedSums = strings.Join(coalescedSums, ", ")
+	}
+	rows, err := pool.QueryContext(context.Background(), fmt.Sprintf("SELECT `partition_id`, `packed_key`, %s FROM %s WHERE %s ORDER BY `partition_id`, `packed_key`",
+		selectedSums, table.dataFrames.aggregateTables[frame.Index].qualifiedName(), where), args...)
 	if err != nil {
 		return nil, fmt.Errorf("table %q frame %q: reading its aggregate rows: %w", table.Name, frame.Name, err)
 	}
@@ -354,11 +630,11 @@ func (table *MariaTable) readAggregateRows(frame *dataframe.Frame, partition int
 	aggregateRows := []dataframe.AggregateRow{}
 	for rows.Next() {
 		row := dataframe.AggregateRow{Sums: make([]int64, len(sumColumns))}
-		targets := []any{&row.PackedKey}
+		targets := []any{&row.Partition, &row.PackedKey}
 		for position := range row.Sums {
 			targets = append(targets, &row.Sums[position])
 		}
-		if err := rows.Scan(append(targets, &row.Updated)...); err != nil {
+		if err := rows.Scan(targets...); err != nil {
 			return nil, err
 		}
 		aggregateRows = append(aggregateRows, row)
@@ -366,18 +642,68 @@ func (table *MariaTable) readAggregateRows(frame *dataframe.Frame, partition int
 	return aggregateRows, rows.Err()
 }
 
+// readSelectionFileMarks reads the file marks of a table partition in a selection's range
+// (FileMarkRange), by Part then file key: one row per file, whatever its rows. A derived frame reads
+// its source's marks; a frame with UseFileCache takes from its file cache the `updated` each cached
+// file was built at (BuiltUpdated).
+func (table *MariaTable) readSelectionFileMarks(frame *dataframe.Frame, partition int64, selection dataframe.Selection) ([]dataframe.FileMark, error) {
+	pool, err := sharedConnection()
+	if err != nil {
+		return nil, err
+	}
+	storedFrame := storedFrameOf(frame)
+	fromPart, toPart, fromFileKey, toFileKey := storedFrame.FileMarkRange(selection)
+	marksTable := table.dataFrames.fileMarkTables[storedFrame.Index].qualifiedName()
+	builtUpdated, cacheJoin := "0", ""
+	if frame.UsesFileCache {
+		builtUpdated = "COALESCE(c.`built_updated`, 0)"
+		cacheJoin = " LEFT JOIN " + table.dataFrames.fileCacheTables[frame.Name].qualifiedName() +
+			" c ON c.`partition_id` = m.`partition_id` AND c.`part` = m.`part` AND c.`file_key` = m.`file_key`"
+	}
+	rows, err := pool.QueryContext(context.Background(), "SELECT m.`part`, m.`file_key`, m.`updated`, "+builtUpdated+" FROM "+marksTable+" m"+cacheJoin+
+		" WHERE m.`partition_id` = ? AND m.`part` BETWEEN ? AND ? AND m.`file_key` BETWEEN ? AND ? ORDER BY m.`part`, m.`file_key`",
+		partition, fromPart, toPart, fromFileKey, toFileKey)
+	if err != nil {
+		return nil, fmt.Errorf("%s: reading the file marks: %w", marksTable, err)
+	}
+	defer rows.Close()
+	marks := []dataframe.FileMark{}
+	for rows.Next() {
+		mark := dataframe.FileMark{Partition: partition}
+		if err := rows.Scan(&mark.Part, &mark.FileKey, &mark.Updated, &mark.BuiltUpdated); err != nil {
+			return nil, err
+		}
+		marks = append(marks, mark)
+	}
+	return marks, rows.Err()
+}
+
 func (table *MariaTable) readFrameRows(request db.FrameRequest) ([]dataframe.Row, *dataframe.Frame, error) {
 	frame, selection, err := table.frameOfRequest(request)
 	if err != nil {
 		return nil, nil, err
 	}
+	if frame.Source != nil {
+		return nil, nil, fmt.Errorf("table %q frame %q is derived from %q: it answers ReadChanged only", table.Name, frame.Name, frame.Source.Name)
+	}
 	aggregateRows, err := table.readAggregateRows(frame, int64(request.Partition), selection)
 	if err != nil {
 		return nil, nil, err
 	}
-	return frame.RowsOfAggregate(aggregateRows, selection), frame, nil
+	rows := frame.RowsOfAggregate(aggregateRows, selection)
+	if request.Selection != nil && frame.Part != nil {
+		rows = dataframe.WithLeadingPart(rows)
+	}
+	return rows, frame, nil
 }
 
+// readFrameChanged answers a client holding raw files: it reads the file marks of the selection, plans
+// there which files the client must receive (PlanChangedFiles), takes the current cached ones (with
+// UseFileCache) and reads the aggregate rows of the rest only, then caches the ones it built. A client
+// whose copies are all current costs one read of the marks. The reads are not one snapshot: a write
+// committed between them stamped its mark after the answer's snapshot (now − TargetLag), so the next
+// read resends its file, and a cache saved meanwhile no longer matches its mark. A derived frame
+// plans and encodes with its own columns over its source's marks and aggregate rows.
 func (table *MariaTable) readFrameChanged(request db.FrameRequest, heldGeneration, heldFiles string) ([]byte, error) {
 	frame, selection, err := table.frameOfRequest(request)
 	if err != nil {
@@ -387,19 +713,127 @@ func (table *MariaTable) readFrameChanged(request db.FrameRequest, heldGeneratio
 	if err != nil {
 		return nil, err
 	}
-	aggregateRows, err := table.readAggregateRows(frame, int64(request.Partition), selection)
+	partition := int64(request.Partition)
+	marks, err := table.readSelectionFileMarks(frame, partition, selection)
 	if err != nil {
 		return nil, err
 	}
-	answer := frame.ChangedFilesOfAggregate(aggregateRows, selection, heldGeneration, held, utils.SUnixTimeOf(db.Now()))
+	plan := frame.PlanChangedFiles(marks, selection, heldGeneration, held)
+	cachedContents := map[dataframe.FileMark][]byte{}
+	if frame.UsesFileCache {
+		if cachedContents, err = table.readCachedFiles(frame, plan.Send); err != nil {
+			return nil, err
+		}
+	}
+	storedFrame := storedFrameOf(frame)
+	aggregateRows, err := table.readAggregateRanges(storedFrame, storedFrame.AggregateRangesOf(partition, plan.UncachedFiles(cachedContents)))
+	if err != nil {
+		return nil, err
+	}
+	now := utils.SUnixTimeOf(db.Now())
+	answer, builtContents, err := frame.ChangedFilesOfPlan(plan, aggregateRows, cachedContents, selection, now)
+	if err != nil {
+		return nil, err
+	}
+	table.cacheBuiltFiles(frame, builtContents, now)
 	return dataframe.AppendChangedFiles(nil, answer), nil
 }
 
-// setFrameRowKey sets the frame's Keys and Rows columns of the key record. A ToFrames frame names a
-// frame struct's fields, not the record's: its rows leave the key empty.
+// readCachedFiles reads the cached files of the marks whose cache is current (HasCurrentCache), by
+// mark. The statement checks again that the cache matches the mark: a file changed since the marks
+// were read is left out, and its rows are read instead.
+func (table *MariaTable) readCachedFiles(frame *dataframe.Frame, marks []dataframe.FileMark) (map[dataframe.FileMark][]byte, error) {
+	cachedContents := map[dataframe.FileMark][]byte{}
+	markByFile := map[[2]int64]dataframe.FileMark{}
+	cachedMarks := []dataframe.FileMark{}
+	for _, mark := range marks {
+		if mark.HasCurrentCache() {
+			markByFile[[2]int64{mark.Part, mark.FileKey}] = mark
+			cachedMarks = append(cachedMarks, mark)
+		}
+	}
+	if len(cachedMarks) == 0 {
+		return cachedContents, nil
+	}
+	pool, err := sharedConnection()
+	if err != nil {
+		return nil, err
+	}
+	marksTable := table.dataFrames.fileMarkTables[storedFrameOf(frame).Index].qualifiedName()
+	cacheTable := table.dataFrames.fileCacheTables[frame.Name].qualifiedName()
+	for chunkStart := 0; chunkStart < len(cachedMarks); chunkStart += maxFileMarksPerStatement {
+		chunk := cachedMarks[chunkStart:min(chunkStart+maxFileMarksPerStatement, len(cachedMarks))]
+		condition, args := fileMarkCondition("c", chunk)
+		rows, err := pool.QueryContext(context.Background(), "SELECT c.`part`, c.`file_key`, c.`data` FROM "+cacheTable+" c JOIN "+marksTable+
+			" m ON m.`partition_id` = c.`partition_id` AND m.`part` = c.`part` AND m.`file_key` = c.`file_key`"+
+			" WHERE c.`built_updated` = m.`updated` AND "+condition, args...)
+		if err != nil {
+			return nil, fmt.Errorf("%s: reading the cached files: %w", cacheTable, err)
+		}
+		for rows.Next() {
+			var part, fileKey int64
+			var content []byte
+			if err := rows.Scan(&part, &fileKey, &content); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			// The scan target is reused by the driver: the content is copied, empty for a file without rows.
+			cachedContents[markByFile[[2]int64{part, fileKey}]] = append([]byte{}, content...)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return cachedContents, nil
+}
+
+// cacheBuiltFiles keeps the files a ReadChanged built that are cacheable (IsCacheable), each labelled
+// with the `updated` it was built at, in one transaction (one round trip). Each is written only while
+// its mark still holds that `updated` (INSERT … SELECT from the mark: under read committed a consistent
+// read, which locks no mark and waits on no writer), so a file whose mark moved since is left alone. A
+// failed save only logs: the answer already has its files.
+func (table *MariaTable) cacheBuiltFiles(frame *dataframe.Frame, builtContents map[dataframe.FileMark][]byte, now int64) {
+	cacheableMarks := []dataframe.FileMark{}
+	for mark := range builtContents {
+		if frame.IsCacheable(mark, now) {
+			cacheableMarks = append(cacheableMarks, mark)
+		}
+	}
+	if len(cacheableMarks) == 0 {
+		return
+	}
+	marksTable := table.dataFrames.fileMarkTables[storedFrameOf(frame).Index].qualifiedName()
+	cacheTable := table.dataFrames.fileCacheTables[frame.Name].qualifiedName()
+	slices.SortFunc(cacheableMarks, func(left, right dataframe.FileMark) int {
+		return cmp.Or(cmp.Compare(left.Part, right.Part), cmp.Compare(left.FileKey, right.FileKey))
+	})
+	statement := "INSERT INTO " + cacheTable + " (`partition_id`, `part`, `file_key`, `built_updated`, `data`)" +
+		" SELECT `partition_id`, `part`, `file_key`, `updated`, ? FROM " + marksTable +
+		" WHERE `partition_id` = ? AND `part` = ? AND `file_key` = ? AND `updated` = ?" +
+		" ON DUPLICATE KEY UPDATE `built_updated` = VALUES(`built_updated`), `data` = VALUES(`data`)"
+	err := runTransaction(func(transaction *writeTransaction) error {
+		for _, mark := range cacheableMarks {
+			if err := transaction.queue(statement, builtContents[mark], mark.Partition, mark.Part, mark.FileKey, mark.Updated); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Println("DataFrame file cache: saving", len(cacheableMarks), "file(s) of", table.Name, frame.Name, "failed:", err)
+	}
+}
+
+// setFrameRowKey sets the frame's Keys, Rows and Part columns of the key record. A ToFrames frame
+// names a frame struct's fields, not the record's: its rows leave the key empty.
 func (table *MariaTable) setFrameRowKey(frame *dataframe.Frame, keyPointer unsafe.Pointer, row dataframe.Row) {
 	if frame.IsProjected {
 		return
+	}
+	if frame.Part != nil {
+		column := table.ColumnsMap[frame.Part.FieldName]
+		column.SetValue(keyPointer, db.CoerceManagedInteger(column, row.Part))
 	}
 	for keyIndex, key := range frame.Keys {
 		column := table.ColumnsMap[key.FieldName]
@@ -430,7 +864,7 @@ func (table *MariaTable) deployFrameAggregates(pool *sql.DB) error {
 		aggregateTable := table.dataFrames.aggregateTables[frameIndex].name
 		var storedShape string
 		err := pool.QueryRowContext(context.Background(), "SELECT `shape` FROM "+shapesTable+" WHERE `aggregate_table` = ?", aggregateTable).Scan(&storedShape)
-		if err == nil && storedShape == frame.AggregateShape() {
+		if err == nil && storedShape == aggregateTableShape(frame) {
 			continue
 		}
 		// Recreated, not altered: a removed or renamed sum column would stay behind as NOT NULL.
@@ -446,8 +880,25 @@ func (table *MariaTable) deployFrameAggregates(pool *sql.DB) error {
 			return err
 		}
 		if _, err := pool.ExecContext(context.Background(), "INSERT INTO "+shapesTable+" (`aggregate_table`, `shape`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `shape` = VALUES(`shape`)",
-			aggregateTable, frame.AggregateShape()); err != nil {
+			aggregateTable, aggregateTableShape(frame)); err != nil {
 			return fmt.Errorf("table %q frame %q: recording its shape: %w", table.Name, frame.Name, err)
+		}
+	}
+	// A file cache of another shape is emptied: a derived frame's files change with its Derive (its
+	// Version) while its source's marks stay, so its cached files would still match them.
+	for _, frame := range table.dataFrames.cachedFrames() {
+		cacheTable := table.dataFrames.fileCacheTables[frame.Name]
+		var storedShape string
+		err := pool.QueryRowContext(context.Background(), "SELECT `shape` FROM "+shapesTable+" WHERE `aggregate_table` = ?", cacheTable.name).Scan(&storedShape)
+		if err == nil && storedShape == frame.AggregateShape() {
+			continue
+		}
+		if _, err := pool.ExecContext(context.Background(), "DELETE FROM "+cacheTable.qualifiedName()); err != nil {
+			return fmt.Errorf("table %q frame %q: emptying its file cache: %w", table.Name, frame.Name, err)
+		}
+		if _, err := pool.ExecContext(context.Background(), "INSERT INTO "+shapesTable+" (`aggregate_table`, `shape`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `shape` = VALUES(`shape`)",
+			cacheTable.name, frame.AggregateShape()); err != nil {
+			return fmt.Errorf("table %q frame %q: recording its file cache shape: %w", table.Name, frame.Name, err)
 		}
 	}
 	return nil
@@ -465,7 +916,7 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 	return runTransaction(func(transaction *writeTransaction) error {
 		lockedTables := []string{}
 		for _, frameIndex := range frameIndexes {
-			lockedTables = append(lockedTables, info.aggregateTables[frameIndex].qualifiedName())
+			lockedTables = append(lockedTables, info.aggregateTables[frameIndex].qualifiedName(), info.fileMarkTables[frameIndex].qualifiedName())
 		}
 		if err := transaction.lockTables("LOCK TABLES " + strings.Join(lockedTables, " WRITE, ") + " WRITE, " + table.qualifiedName() + " READ"); err != nil {
 			return err
@@ -473,9 +924,20 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 		for _, frameIndex := range frameIndexes {
 			statement, args := "DELETE FROM "+info.aggregateTables[frameIndex].qualifiedName(), []any{}
 			if partition != nil {
-				statement, args = statement+" WHERE `partition_id` = ?", []any{*partition}
+				// A frame with a Part keeps the table partition across a range of partition_id.
+				fromPartition, toPartition := info.frames.Frames[frameIndex].PartitionsOf(*partition)
+				statement, args = statement+" WHERE `partition_id` BETWEEN ? AND ?", []any{fromPartition, toPartition}
 			}
 			if err := transaction.queue(statement, args...); err != nil {
+				return err
+			}
+			// The marks go too: a held file the rebuild leaves without rows has no mark, so a client is
+			// answered it empty; every rebuilt file is marked anew below.
+			marksStatement, marksArgs := "DELETE FROM "+info.fileMarkTables[frameIndex].qualifiedName(), []any{}
+			if partition != nil {
+				marksStatement, marksArgs = marksStatement+" WHERE `partition_id` = ?", []any{*partition}
+			}
+			if err := transaction.queue(marksStatement, marksArgs...); err != nil {
 				return err
 			}
 		}
@@ -502,11 +964,8 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 				recordLines, err := info.frames.LinesOf(record)
 				for _, frameIndex := range frameIndexes {
 					frame := &info.frames.Frames[frameIndex]
-					if deltas[frameIndex][recordPartition] == nil {
-						deltas[frameIndex][recordPartition] = map[int64][]int64{}
-					}
 					if err == nil {
-						err = frame.AddLines(deltas[frameIndex][recordPartition], recordLines[frameIndex], 1)
+						err = frame.AddLines(deltas[frameIndex], recordPartition, recordLines[frameIndex], 1)
 					}
 					if err != nil {
 						panic(fmt.Errorf("table %q frame %q: rebuilding its aggregate rows: %w", table.Name, frame.Name, err))
@@ -519,10 +978,32 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 		}
 		updated := db.ManagedUnixTime()
 		for _, frameIndex := range frameIndexes {
-			if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex], updated); err != nil {
+			if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex]); err != nil {
+				return err
+			}
+			if err := table.insertRebuiltFileMarks(transaction, frameIndex, info.frames.Frames[frameIndex].TouchedFiles(deltas[frameIndex]), updated); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// insertRebuiltFileMarks marks every file a rebuild wrote, its marks deleted first under the table lock:
+// plain inserts, by chunks.
+func (table *MariaTable) insertRebuiltFileMarks(transaction *writeTransaction, frameIndex int, files []dataframe.FileMark, updated int32) error {
+	marksTable := table.dataFrames.fileMarkTables[frameIndex].qualifiedName()
+	for chunkStart := 0; chunkStart < len(files); chunkStart += maxFileMarksPerStatement {
+		chunk := files[chunkStart:min(chunkStart+maxFileMarksPerStatement, len(files))]
+		args := make([]any, 0, len(chunk)*4)
+		for _, file := range chunk {
+			args = append(args, file.Partition, file.Part, file.FileKey, updated)
+		}
+		statement := "INSERT INTO " + marksTable + " (`partition_id`, `part`, `file_key`, `updated`) VALUES " +
+			strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(chunk)), ", ")
+		if err := transaction.queue(statement, args...); err != nil {
+			return fmt.Errorf("%s: inserting %d file mark(s): %w", marksTable, len(chunk), err)
+		}
+	}
+	return nil
 }

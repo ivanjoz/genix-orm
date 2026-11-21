@@ -56,6 +56,14 @@ func Deploy(controllers ...db.Controller) error {
 	if err := requireLogStorageEngine(pool, tableSpecsByDatabase); err != nil {
 		return err
 	}
+	// deployFrameAggregates owns the aggregate tables: it recreates one whose frame changed shape, a
+	// change (an INT sum, a week spread) that homologating it in place would refuse.
+	aggregateTableNames := map[string]bool{}
+	for _, mariaTable := range tablesWithFrames {
+		for _, aggregateTable := range mariaTable.dataFrames.aggregateTables {
+			aggregateTableNames[aggregateTable.name] = true
+		}
+	}
 	tableCount, createdCount, alteredCount := 0, 0, 0
 	for database, tableSpecs := range tableSpecsByDatabase {
 		if err := executeDeployStatements(pool, []string{createDatabaseStatement(database)}); err != nil {
@@ -66,6 +74,9 @@ func Deploy(controllers ...db.Controller) error {
 			return err
 		}
 		for _, spec := range tableSpecs {
+			if aggregateTableNames[spec.name] {
+				continue
+			}
 			wasCreated, wasAltered, err := homologateTable(pool, spec, describedTables[spec.name])
 			if err != nil {
 				return err

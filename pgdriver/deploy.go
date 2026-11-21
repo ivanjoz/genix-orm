@@ -48,6 +48,14 @@ func Deploy(controllers ...db.Controller) error {
 		}
 	}
 
+	// deployFrameAggregates owns the aggregate tables: it recreates one whose frame changed shape, a
+	// change (an INTEGER sum, a week spread) that homologating it in place would refuse.
+	aggregateTableNames := map[string]bool{}
+	for _, pgTable := range tablesWithFrames {
+		for _, aggregateTable := range pgTable.dataFrames.aggregateTables {
+			aggregateTableNames[aggregateTable.name] = true
+		}
+	}
 	tableCount, createdCount, alteredCount := 0, 0, 0
 	for schema, tableSpecs := range tableSpecsBySchema {
 		if err := executeDeployStatements(pool, []string{createSchemaStatement(schema)}); err != nil {
@@ -58,6 +66,9 @@ func Deploy(controllers ...db.Controller) error {
 			return err
 		}
 		for _, spec := range tableSpecs {
+			if aggregateTableNames[spec.name] {
+				continue
+			}
 			wasCreated, wasAltered, err := homologateTable(pool, spec, describedTables[spec.name])
 			if err != nil {
 				return err

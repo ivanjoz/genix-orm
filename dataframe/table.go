@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -39,17 +40,19 @@ var frameNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 // stable id (genix-orm's cb tag or field position; a frame struct's field position) that names it in
 // the frame's shape, and whether it is a float. Bits is a Keys or Rows column's width in the packed
 // key of the SQL aggregate tables (aggregate_table.go): declared in the tag (frame:"row,20"), its
-// integer type's non-negative range otherwise.
+// integer type's non-negative range otherwise. On a Sums column it is the integer type's range too, so
+// a SQL driver keeps the sum of an int32 field in an INT column. Kind is the field's Go kind.
 type Column struct {
 	FieldName string
 	ColumnID  int
 	IsFloat   bool
 	Bits      int
+	Kind      reflect.Kind
 }
 
-// Line is one row a record puts in a frame: its Keys values (the file), its Rows values (the row) and
-// its Sums, in that order (floats × FloatScale). A record puts 0..N lines in a frame; two lines of one
-// file and row add up.
+// Line is one row a record puts in a frame: its Keys values (the file), its Rows values (the row), its
+// Sums (floats × FloatScale) and, on a frame with a Part, the Part value last. A record puts 0..N lines
+// in a frame; two lines of one file and row add up.
 type Line []int64
 
 // RecordLines are the lines one record puts in every frame of its table, by frame index.
@@ -78,8 +81,27 @@ type Spec struct {
 	// frame's columns (one line, none for a soft-deleted record).
 	LinesOf func(record unsafe.Pointer) ([]Line, error)
 	// Projection declares the frame by a ToFrames method instead (ProjectionOf): Compile takes the
-	// Keys, Rows, Sums and LinesOf from it, and the spec must list none of them.
+	// Keys, Rows, Sums, Part and LinesOf from it, and the spec must list none of them.
 	Projection *Projection
+	// Part is a column kept in the SQL aggregate table's partition_id instead of its packed key:
+	// partition_id = the table's partition << Part.Bits | the Part value (aggregate_table.go). Every read
+	// filters on it. Only the SQL drivers (pgdriver, mariadbdriver) keep a frame with a Part.
+	Part *Column
+	// UseInt64Part makes partition_id a BIGINT: the table's partition gets 63 − Part.Bits bits instead
+	// of 31 − Part.Bits.
+	UseInt64Part bool
+	// UseWeekSpread takes the Part as a UnixDay (int16) and keeps one aggregate row per week: the
+	// partition holds the epoch week (WeekOfDay) and every summed column becomes 7, one per day of the
+	// week, Monday first. Part.Bits is then the week's width.
+	UseWeekSpread bool
+	// UseFileCache keeps the files a ReadChanged encodes in their file marks (file_marks.go,
+	// mariadbdriver). Not part of the shape: a cached file is the file the rows give.
+	UseFileCache bool
+	// DerivedFrom names the frame a derived frame is read from (derived.go), with Derivation its
+	// function. A derived spec takes no Keys, Rows, Sums, Part, LinesOf or Projection: its columns are
+	// the Derivation's frame struct.
+	DerivedFrom string
+	Derivation  *Derivation
 }
 
 // Frame is one compiled frame.
@@ -95,6 +117,12 @@ type Frame struct {
 	// IsProjected: declared by a ToFrames method, so its columns are a frame struct's, not the record's.
 	IsProjected bool
 	CompactOn   CompactOn
+	// Part, UsesInt64Part, UsesWeekSpread and UsesFileCache are the Spec's Part, UseInt64Part,
+	// UseWeekSpread and UseFileCache.
+	Part           *Column
+	UsesInt64Part  bool
+	UsesWeekSpread bool
+	UsesFileCache  bool
 	// SumsCount is the number of summed columns in its files: the Sums, then the record count.
 	SumsCount int
 	// Shape names the layout of its files and what fills them (column ids, Count, the mask, the
@@ -104,7 +132,14 @@ type Frame struct {
 	// shape is skipped (that frame is rebuilt anyway).
 	shapeTag uint16
 	Folder   string // dtf/<table id>/<name>/, a folder per partition in it
-	linesOf  func(record unsafe.Pointer) ([]Line, error)
+	// Source is a derived frame's source frame (derived.go), nil for a stored frame. Index is then its
+	// position in Table.DerivedFrames.
+	Source     *Frame
+	derivation *Derivation
+	// projection is a projected frame's compiled ToFrames, which a derived frame reads its source
+	// rows through.
+	projection *Projection
+	linesOf    func(record unsafe.Pointer) ([]Line, error)
 	// newLineReader is a projected frame's (Projection.newLineReader); nil for a frame declared by
 	// columns, read through linesOf.
 	newLineReader func() lineReader
@@ -117,24 +152,38 @@ type Table struct {
 	// each partition (versionsKeyOf).
 	Folder string
 	Frames []Frame
+	// DerivedFrames are the frames derived from Frames (derived.go): no lines, no store, no aggregate
+	// table. Kept apart, so every write and rebuild walks the stored frames only.
+	DerivedFrames []Frame
 }
 
 // Compile checks the specs and compiles them. tableID names the table's folder (utils.EncodeUintBase64).
 func Compile(tableName string, tableID uint64, specs []Spec) (*Table, error) {
 	tableFolder := Folder + utils.EncodeUintBase64(tableID) + "/"
 	table := &Table{Name: tableName, Folder: tableFolder}
+	derivedSpecs := []Spec{}
 	for _, spec := range specs {
+		// A derived frame needs its source compiled: it is compiled once every stored frame is.
+		if spec.DerivedFrom != "" || spec.Derivation != nil {
+			derivedSpecs = append(derivedSpecs, spec)
+			continue
+		}
 		if spec.Projection != nil {
-			if spec.Keys != nil || spec.Rows != nil || spec.Sums != nil || spec.LinesOf != nil {
-				return nil, fmt.Errorf("dataframe: %s frame %q is declared by ToFrames: it takes no Keys, Rows, Sums or LinesOf", tableName, spec.Name)
+			if spec.Keys != nil || spec.Rows != nil || spec.Sums != nil || spec.Part != nil || spec.LinesOf != nil {
+				return nil, fmt.Errorf("dataframe: %s frame %q is declared by ToFrames: it takes no Keys, Rows, Sums, Part or LinesOf", tableName, spec.Name)
 			}
-			spec.Keys, spec.Rows, spec.Sums, spec.LinesOf = spec.Projection.Keys, spec.Projection.Rows, spec.Projection.Sums, spec.Projection.linesOf
+			spec.Keys, spec.Rows, spec.Sums, spec.Part, spec.LinesOf = spec.Projection.Keys, spec.Projection.Rows, spec.Projection.Sums, spec.Projection.Part, spec.Projection.linesOf
+		}
+		if err := checkPart(spec); err != nil {
+			return nil, fmt.Errorf("dataframe: %s frame %q %w", tableName, spec.Name, err)
 		}
 		if !frameNamePattern.MatchString(spec.Name) || slices.ContainsFunc(table.Frames, func(frame Frame) bool { return frame.Name == spec.Name }) {
 			return nil, fmt.Errorf("dataframe: %s frame name %q must be unique and hold only a-z, 0-9 and '-'", tableName, spec.Name)
 		}
-		if len(spec.Keys) == 0 || len(spec.Keys) > 3 || len(spec.Rows) == 0 || len(spec.Rows) > MaxRowColumns || (len(spec.Sums) == 0 && !spec.Count) {
-			return nil, fmt.Errorf("dataframe: %s frame %q needs 1 to 3 Keys, 1 to %d Rows, and Sums or Count", tableName, spec.Name, MaxRowColumns)
+		// Only a frame with a Part may have no Keys: its Part names its files. The file backends refuse a
+		// Part, so a frame without Keys only reaches the SQL drivers.
+		if (len(spec.Keys) == 0 && spec.Part == nil) || len(spec.Keys) > 3 || len(spec.Rows) == 0 || len(spec.Rows) > MaxRowColumns || (len(spec.Sums) == 0 && !spec.Count) {
+			return nil, fmt.Errorf("dataframe: %s frame %q needs 1 to 3 Keys (0 with a Part), 1 to %d Rows, and Sums or Count", tableName, spec.Name, MaxRowColumns)
 		}
 		if spec.CompactOn.Records < 0 || spec.CompactOn.Seconds < 0 {
 			return nil, fmt.Errorf("dataframe: %s frame %q CompactOn takes no negative Records or Seconds", tableName, spec.Name)
@@ -143,6 +192,9 @@ func Compile(tableName string, tableID uint64, specs []Spec) (*Table, error) {
 			return nil, fmt.Errorf("dataframe: %s frame %q has no LinesOf", tableName, spec.Name)
 		}
 		frameColumns := slices.Concat(spec.Keys, spec.Rows, spec.Sums)
+		if spec.Part != nil {
+			frameColumns = append(frameColumns, *spec.Part)
+		}
 		for i, column := range frameColumns {
 			if column.IsFloat && i < len(spec.Keys)+len(spec.Rows) {
 				return nil, fmt.Errorf("dataframe: %s frame %q Keys and Rows must be integers, %q is a float", tableName, spec.Name, column.FieldName)
@@ -152,9 +204,10 @@ func Compile(tableName string, tableID uint64, specs []Spec) (*Table, error) {
 			}
 		}
 		frame := Frame{Name: spec.Name, Index: len(table.Frames), Keys: spec.Keys, Rows: spec.Rows, Sums: spec.Sums, CountsRecords: spec.Count,
-			UsesZeroSumsMask: spec.UseZeroSumsMask, IsProjected: spec.Projection != nil, CompactOn: spec.CompactOn, SumsCount: len(spec.Sums), Folder: tableFolder + spec.Name + "/", linesOf: spec.LinesOf}
+			UsesZeroSumsMask: spec.UseZeroSumsMask, IsProjected: spec.Projection != nil, CompactOn: spec.CompactOn, SumsCount: len(spec.Sums), Folder: tableFolder + spec.Name + "/", linesOf: spec.LinesOf,
+			Part: spec.Part, UsesInt64Part: spec.UseInt64Part, UsesWeekSpread: spec.UseWeekSpread, UsesFileCache: spec.UseFileCache}
 		if spec.Projection != nil {
-			frame.newLineReader = spec.Projection.newLineReader
+			frame.newLineReader, frame.projection = spec.Projection.newLineReader, spec.Projection
 		}
 		if spec.Count {
 			frame.SumsCount++
@@ -169,14 +222,51 @@ func Compile(tableName string, tableID uint64, specs []Spec) (*Table, error) {
 		}
 		table.Frames = append(table.Frames, frame)
 	}
+	// Table.Frames is complete: a derived frame's Source points into it.
+	for _, spec := range derivedSpecs {
+		if table.FrameNamed(spec.Name) != nil {
+			return nil, fmt.Errorf("dataframe: %s frame name %q must be unique", tableName, spec.Name)
+		}
+		frame, err := table.compileDerived(spec)
+		if err != nil {
+			return nil, fmt.Errorf("dataframe: %s derived frame %q %w", tableName, spec.Name, err)
+		}
+		table.DerivedFrames = append(table.DerivedFrames, frame)
+	}
 	return table, nil
 }
 
-// FrameNamed returns the frame called name, nil when the table has none.
+// checkPart refuses a Part the aggregate table can't keep: a float, a flag without a Part, a week
+// spread over anything but an int16 UnixDay, or a Part that leaves the table's partition no bits.
+func checkPart(spec Spec) error {
+	if spec.Part == nil {
+		if spec.UseInt64Part || spec.UseWeekSpread {
+			return errors.New("declares UseInt64Part or UseWeekSpread without a Part")
+		}
+		return nil
+	}
+	if spec.Part.IsFloat || spec.Part.Bits < 1 {
+		return fmt.Errorf("Part %s must be an integer with a width (frame:\"part,15\")", spec.Part.FieldName)
+	}
+	if spec.UseWeekSpread && spec.Part.Kind != reflect.Int16 {
+		return fmt.Errorf("UseWeekSpread takes an int16 UnixDay Part, %s is a %v", spec.Part.FieldName, spec.Part.Kind)
+	}
+	if partitionIDBits(spec.UseInt64Part)-spec.Part.Bits < 1 {
+		return fmt.Errorf("Part %s takes %d bits, which leaves none for the table's partition in partition_id", spec.Part.FieldName, spec.Part.Bits)
+	}
+	return nil
+}
+
+// FrameNamed returns the frame called name, stored or derived, nil when the table has none.
 func (table *Table) FrameNamed(name string) *Frame {
 	for i := range table.Frames {
 		if table.Frames[i].Name == name {
 			return &table.Frames[i]
+		}
+	}
+	for i := range table.DerivedFrames {
+		if table.DerivedFrames[i].Name == name {
+			return &table.DerivedFrames[i]
 		}
 	}
 	return nil
@@ -197,6 +287,10 @@ func shapeOf(frame Frame, version int) string {
 		return strings.Join(ids, ".")
 	}
 	layout := fmt.Sprintf("v7|%d|%s|%s|%s|%t|%t", version, columnIDs(frame.Keys), columnIDs(frame.Rows), columnIDs(frame.Sums), frame.CountsRecords, frame.UsesZeroSumsMask)
+	// Only a frame with a Part names it, so the shape of every other frame stays what it was.
+	if frame.Part != nil {
+		layout += fmt.Sprintf("|part:%d,%d,%t,%t", frame.Part.ColumnID, frame.Part.Bits, frame.UsesInt64Part, frame.UsesWeekSpread)
+	}
 	return fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(layout)))
 }
 
@@ -241,8 +335,8 @@ func (frame *Frame) checkLine(line Line) error {
 		if value >= MaxMagnitude || value <= -MaxMagnitude {
 			return fmt.Errorf("holds %d, outside what a frame keeps (±2^60)", value)
 		}
-		if value < 0 && v < keysAndRows {
-			return errors.New("takes no negative Keys or Rows value")
+		if value < 0 && (v < keysAndRows || (frame.Part != nil && v == len(line)-1)) {
+			return errors.New("takes no negative Keys, Rows or Part value")
 		}
 	}
 	return nil
@@ -273,8 +367,14 @@ func (frame *Frame) lineReader(tableName string) lineReader {
 	}
 }
 
-// lineLength is how many values a line of the frame holds: its Keys, Rows and Sums.
-func (frame *Frame) lineLength() int { return len(frame.Keys) + len(frame.Rows) + len(frame.Sums) }
+// lineLength is how many values a line of the frame holds: its Keys, Rows and Sums, and its Part.
+func (frame *Frame) lineLength() int {
+	length := len(frame.Keys) + len(frame.Rows) + len(frame.Sums)
+	if frame.Part != nil {
+		length++
+	}
+	return length
+}
 
 // rowKey names a row of a file: its Rows values in order, the positions past len(Frame.Rows) 0. A
 // fixed array, so it keys a map without an allocation.
@@ -293,7 +393,10 @@ func (frame *Frame) rowOf(line Line) rowKey {
 }
 
 // sumsOf is what a line adds to its row: its Sums.
-func (frame *Frame) sumsOf(line Line) []int64 { return line[len(frame.Keys)+len(frame.Rows):] }
+func (frame *Frame) sumsOf(line Line) []int64 {
+	sumsStart := len(frame.Keys) + len(frame.Rows)
+	return line[sumsStart : sumsStart+len(frame.Sums)]
+}
 
 // partitionFolderOf is the folder of one partition's files: <folder><partition>/. Its generations are
 // folders in it.

@@ -93,6 +93,9 @@ func configureDataFrames(table *ObTable, schema db.TableSchema, schemaStruct ref
 	}
 	specs := make([]dataframe.Spec, len(schema.DataFrames))
 	for specIndex, declared := range schema.DataFrames {
+		if declared.DerivedFrom != "" || declared.Derive != nil {
+			fail("frame %q is derived: only mariadbdriver keeps derived frames", declared.Name)
+		}
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
 			UseZeroSumsMask: declared.UseZeroSumsMask, CompactOn: declared.CompactOn, Projection: declared.ToFrames}
 		if declared.ToFrames != nil {
@@ -127,6 +130,12 @@ func configureDataFrames(table *ObTable, schema db.TableSchema, schemaStruct ref
 	frames, err := dataframe.Compile(table.Name, uint64(table.ID), specs)
 	if err != nil {
 		fail("%v", err)
+	}
+	// A Part lives in a SQL aggregate table's partition_id: the file frames have none.
+	for specIndex, declared := range schema.DataFrames {
+		if declared.Part != nil || declared.UseInt64Part || declared.UseWeekSpread || frames.Frames[specIndex].Part != nil {
+			fail("frame %q declares a Part, UseInt64Part or UseWeekSpread: only pgdriver and mariadbdriver keep them", declared.Name)
+		}
 	}
 	info := &dataFrameInfo{frames: frames, recordType: recordTyped.BaseStructType(),
 		logTable: dataFrameLogTableSpec(table.Namespace, table.Name, "", 0)}

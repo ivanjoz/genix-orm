@@ -113,18 +113,35 @@ func (query *FrameQuery[TableT, RecordT]) ExecChanged(heldGeneration, heldFiles 
 }
 
 // FrameSelection turns a request's filters into the dataframe selection of a frame: an Equals or
-// Between on Keys[0], then Equals on a leading run of the later Keys, and no other column.
+// Between on Keys[0], then Equals on a leading run of the later Keys, on a frame with a Part an Equals
+// or Between on it, and no other column.
 func FrameSelection(frame *dataframe.Frame, filters []FrameFilter) (dataframe.Selection, error) {
 	queryName := fmt.Sprintf("db: QueryFrame(%q)", frame.Name)
 	filterByColumn := map[string]FrameFilter{}
 	for _, filter := range filters {
 		filterByColumn[filter.Column] = filter
 	}
+	// The Part is pulled out first, so the Keys' checks below see the Keys' filters only.
+	var partFilter FrameFilter
+	if frame.Part != nil {
+		var isFiltered bool
+		if partFilter, isFiltered = filterByColumn[frame.Part.FieldName]; !isFiltered {
+			return dataframe.Selection{}, fmt.Errorf("%s needs an Equals or a Between on its Part %s", queryName, frame.Part.FieldName)
+		}
+		delete(filterByColumn, frame.Part.FieldName)
+	}
+	// A frame without Keys (it has a Part) is selected by its Part alone.
+	if len(frame.Keys) == 0 {
+		if len(filterByColumn) != 0 {
+			return dataframe.Selection{}, fmt.Errorf("%s takes a filter on its Part %s only", queryName, frame.Part.FieldName)
+		}
+		return dataframe.Selection{FromPart: partFilter.From, ToPart: partFilter.To}, nil
+	}
 	firstKey, isFiltered := filterByColumn[frame.Keys[0].FieldName]
 	if !isFiltered {
 		return dataframe.Selection{}, fmt.Errorf("%s needs an Equals or a Between on %s", queryName, frame.Keys[0].FieldName)
 	}
-	selection := dataframe.Selection{FromKey: firstKey.From, ToKey: firstKey.To}
+	selection := dataframe.Selection{FromKey: firstKey.From, ToKey: firstKey.To, FromPart: partFilter.From, ToPart: partFilter.To}
 	for _, key := range frame.Keys[1:] {
 		filter, isFiltered := filterByColumn[key.FieldName]
 		if !isFiltered {

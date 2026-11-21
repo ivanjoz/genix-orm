@@ -299,6 +299,39 @@ type DataFrame struct {
 	// CompactOn makes a read compact the partition it reads, before answering, once Records records
 	// changed since the last compaction or Seconds passed since it. Zero: only CompactDataFrames does.
 	CompactOn CompactOn
+	// Part is an integer column kept in the aggregate table's partition_id instead of its packed key:
+	// partition_id = the table's partition << the Part's bits | the Part value. Every read must filter
+	// on it (Equals or Between). A ToFrames frame tags it frame:"part,<bits>". Only pgdriver and
+	// mariadbdriver keep it.
+	Part Coln
+	// UseInt64Part makes partition_id a BIGINT. Without it the table's partition and the Part share 31 bits.
+	UseInt64Part bool
+	// UseWeekSpread takes the Part as an int16 UnixDay and keeps one aggregate row per epoch week, each
+	// summed column spread over 7 nullable columns (<sum>_1 … <sum>_7, Monday first). Reads still answer
+	// one row per day. The Part's bits are then the week's (13 bits reach ~2126).
+	UseWeekSpread bool
+	// UseFileCache keeps each file a ReadChanged encodes in its file mark (mariadbdriver only), served
+	// to the next client while the file has not changed: a first load reads the cached files instead of
+	// the aggregate rows. A file is cached once it changed more than TargetLag (2 minutes) ago, so the
+	// files still changing (today's) are not rewritten on every read.
+	UseFileCache bool
+	// DerivedFrom makes the frame derived from another frame of the table (by name; one declared by
+	// ToFrames): no aggregate table and nothing on the write path. Each of the source's rows is turned
+	// into a row of this frame by Derive, the rows landing on one row are summed, and the files go out
+	// through ReadChanged only, cached with UseFileCache. Its Part and Keys are the source's (same field
+	// names and widths), so a derived file changes exactly when its source file does and reuses its
+	// marks. Bump Version when Derive's logic changes. mariadbdriver only.
+	DerivedFrom string
+	// Derive is the derived frame's function: db.DeriveFrame(func(source *SaleSummaryFrame, derived
+	// *SaleQuantityFrame) bool { … }).
+	Derive *dataframe.Derivation
+}
+
+// DeriveFrame compiles a DataFrame.Derive function: it receives one row of the source frame (S, the
+// source's ToFrames struct) and fills the derived row (D, a struct tagged as a ToFrames one), whose Part
+// and Keys come filled from the source. It returns false to leave the row out. It must be pure.
+func DeriveFrame[S any, D any](derive func(source *S, derived *D) bool) *dataframe.Derivation {
+	return dataframe.DerivationOf(derive)
 }
 
 // CompactOn is when a read compacts the DataFrame partition it reads (dataframe/compact.go).
@@ -306,7 +339,7 @@ type CompactOn = dataframe.CompactOn
 
 // ToFrames compiles a record's ToFrames method for DataFrame.ToFrames: it appends the record's lines
 // to the slice it is given and returns it, as structs whose fields are tagged frame:"key",
-// frame:"row" or frame:"sum". It must be pure: it is called on the record before and after each
+// frame:"row", frame:"sum" or frame:"part". It must be pure: it is called on the record before and after each
 // write. A rebuild hands it one reused buffer, so it must not keep the slice.
 func ToFrames[R any, F any](method func(*R, []F) []F) *dataframe.Projection {
 	return dataframe.ProjectionOf(method)

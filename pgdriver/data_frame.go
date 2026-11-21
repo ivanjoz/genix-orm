@@ -66,8 +66,12 @@ func configureDataFrames(table *PgTable, schema db.TableSchema, schemaStruct ref
 	}
 	specs := make([]dataframe.Spec, len(schema.DataFrames))
 	for specIndex, declared := range schema.DataFrames {
+		if declared.DerivedFrom != "" || declared.Derive != nil {
+			fail("frame %q is derived: only mariadbdriver keeps derived frames", declared.Name)
+		}
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
-			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames}
+			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames,
+			UseInt64Part: declared.UseInt64Part, UseWeekSpread: declared.UseWeekSpread}
 		if declared.ToFrames != nil {
 			continue
 		}
@@ -84,8 +88,9 @@ func configureDataFrames(table *PgTable, schema db.TableSchema, schemaStruct ref
 			}
 			lineColumns = append(lineColumns, column)
 			// The column's position names it in the frames' shape; its integer type sizes its packed-key width.
+			fieldKind := column.GetInfo().Field.Type.Kind()
 			return dataframe.Column{FieldName: column.GetName(), ColumnID: int(column.GetInfo().Idx), IsFloat: isFloat,
-				Bits: dataframe.IntegerKindBits(column.GetInfo().Field.Type.Kind())}
+				Bits: dataframe.IntegerKindBits(fieldKind), Kind: fieldKind}
 		}
 		for _, column := range declared.Keys {
 			specs[specIndex].Keys = append(specs[specIndex].Keys, frameColumnOf(column))
@@ -95,6 +100,11 @@ func configureDataFrames(table *PgTable, schema db.TableSchema, schemaStruct ref
 		}
 		for _, column := range declared.Sums {
 			specs[specIndex].Sums = append(specs[specIndex].Sums, frameColumnOf(column))
+		}
+		// The Part goes last in the line, after the Sums.
+		if declared.Part != nil {
+			partColumn := frameColumnOf(declared.Part)
+			specs[specIndex].Part = &partColumn
 		}
 		specs[specIndex].LinesOf = columnLinesOf(lineColumns, statusColumn)
 	}
@@ -178,25 +188,45 @@ func (info *dataFrameInfo) cloneRecord(source unsafe.Pointer) unsafe.Pointer {
 /* The aggregate tables */
 
 // aggregateTableSpec is a frame's aggregate table: a column per summed value, named after its frame
-// struct field (record_count for the count).
+// struct field (record_count for the count), INTEGER for an int32 field and BIGINT otherwise.
+// partition_id is a BIGINT with UseInt64Part. The 7 day columns of a week spread are nullable: a day
+// nothing moved on stays NULL, which costs a bit of the row's null bitmap and no bytes.
 func aggregateTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
-	columns := []columnSpec{{"partition_id", "INTEGER", true}, {"packed_key", "BIGINT", true}}
-	for _, sumColumnName := range aggregateSumColumns(frame) {
-		columns = append(columns, columnSpec{sumColumnName, "BIGINT", true})
+	partitionType := "INTEGER"
+	if frame.UsesInt64Part {
+		partitionType = "BIGINT"
+	}
+	columns := []columnSpec{{"partition_id", partitionType, true}, {"packed_key", "BIGINT", true}}
+	for storedPosition, sumColumnName := range aggregateSumColumns(frame) {
+		sumType := "BIGINT"
+		if frame.StoredSumIsInt32(storedPosition) {
+			sumType = "INTEGER"
+		}
+		columns = append(columns, columnSpec{sumColumnName, sumType, !frame.UsesWeekSpread})
 	}
 	columns = append(columns, columnSpec{"updated", "INTEGER", true})
 	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_")),
 		columns: columns, primaryKey: []string{"partition_id", "packed_key"}}
 }
 
-// aggregateSumColumns names the summed columns of a frame's aggregate table, in its sums' order.
+// aggregateSumColumns names the summed columns of a frame's aggregate table, in its stored sums' order:
+// with a week spread each one 7 times, <name>_1 (Monday) … <name>_7 (Sunday).
 func aggregateSumColumns(frame *dataframe.Frame) []string {
-	names := make([]string, 0, frame.SumsCount)
+	baseNames := make([]string, 0, frame.SumsCount)
 	for _, sumColumn := range frame.Sums {
-		names = append(names, db.ToSnakeCase(sumColumn.FieldName))
+		baseNames = append(baseNames, db.ToSnakeCase(sumColumn.FieldName))
 	}
 	if frame.CountsRecords {
-		names = append(names, "record_count")
+		baseNames = append(baseNames, "record_count")
+	}
+	if !frame.UsesWeekSpread {
+		return baseNames
+	}
+	names := make([]string, 0, frame.StoredSumsCount())
+	for _, baseName := range baseNames {
+		for day := 1; day <= dataframe.WeekSpreadDays; day++ {
+			names = append(names, fmt.Sprintf("%s_%d", baseName, day))
+		}
 	}
 	return names
 }
@@ -218,7 +248,7 @@ func (table *PgTable) writeFrameAggregates(transaction *writeTransaction, phase 
 		lastIndexByKey[keyToken] = len(recordIndexes)
 		recordIndexes = append(recordIndexes, recordIndex)
 	}
-	// deltas[frame][partition][packed key] are the sums each touched row moves by.
+	// deltas[frame][partition_id][packed key] are the sums each touched row moves by.
 	deltas := make([]map[int64]map[int64][]int64, len(info.frames.Frames))
 	for frameIndex := range deltas {
 		deltas[frameIndex] = map[int64]map[int64][]int64{}
@@ -244,15 +274,12 @@ func (table *PgTable) writeFrameAggregates(transaction *writeTransaction, phase 
 		}
 		for frameIndex := range info.frames.Frames {
 			frame := &info.frames.Frames[frameIndex]
-			if deltas[frameIndex][partition] == nil {
-				deltas[frameIndex][partition] = map[int64][]int64{}
-			}
 			if isStored {
-				if err := frame.AddLines(deltas[frameIndex][partition], storedLines[frameIndex], -1); err != nil {
+				if err := frame.AddLines(deltas[frameIndex], partition, storedLines[frameIndex], -1); err != nil {
 					return fmt.Errorf("table %q: %w", table.Name, err)
 				}
 			}
-			if err := frame.AddLines(deltas[frameIndex][partition], writtenLines[frameIndex], 1); err != nil {
+			if err := frame.AddLines(deltas[frameIndex], partition, writtenLines[frameIndex], 1); err != nil {
 				return fmt.Errorf("table %q: %w", table.Name, err)
 			}
 		}
@@ -281,7 +308,12 @@ func (table *PgTable) upsertAggregateRows(transaction *writeTransaction, frameIn
 		for _, delta := range dataframe.SortedDeltas(deltasByPartition[partition]) {
 			args = append(args, partition, delta.PackedKey)
 			for _, sum := range delta.Sums {
-				args = append(args, sum)
+				// A week spread's day that doesn't move is NULL: a new row leaves it NULL, a stored one keeps it.
+				if sum == 0 && frame.UsesWeekSpread {
+					args = append(args, nil)
+				} else {
+					args = append(args, sum)
+				}
 			}
 			args = append(args, updated)
 			rowCount++
@@ -292,7 +324,13 @@ func (table *PgTable) upsertAggregateRows(transaction *writeTransaction, frameIn
 	}
 	assignments := make([]string, 0, len(sumColumns)+1)
 	for _, sumColumn := range sumColumns {
-		assignments = append(assignments, fmt.Sprintf(`%s = "stored".%s + EXCLUDED.%s`, quoteName(sumColumn), quoteName(sumColumn), quoteName(sumColumn)))
+		column := quoteName(sumColumn)
+		assignment := fmt.Sprintf(`%s = "stored".%s + EXCLUDED.%s`, column, column, column)
+		if frame.UsesWeekSpread {
+			// Both set: their sum; one NULL: the other. A day that nets to zero goes back to NULL.
+			assignment = fmt.Sprintf(`%s = NULLIF(COALESCE("stored".%s + EXCLUDED.%s, "stored".%s, EXCLUDED.%s), 0)`, column, column, column, column, column)
+		}
+		assignments = append(assignments, assignment)
 	}
 	assignments = append(assignments, `"updated" = EXCLUDED."updated"`)
 	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?, ", len(sumColumns)+3), ", ") + ")"
@@ -314,6 +352,9 @@ func (table *PgTable) frameOfRequest(request db.FrameRequest) (*dataframe.Frame,
 	}
 	frame := table.dataFrames.frames.FrameNamed(request.Frame)
 	if request.Selection != nil {
+		if frame.Part != nil {
+			return nil, dataframe.Selection{}, fmt.Errorf("table %q frame %q has a Part: FrameSQL does not read it yet", table.Name, frame.Name)
+		}
 		return frame, *request.Selection, nil
 	}
 	filters := request.Filters
@@ -331,16 +372,26 @@ func (table *PgTable) frameOfRequest(request db.FrameRequest) (*dataframe.Frame,
 	return frame, selection, err
 }
 
-// readAggregateRows reads the aggregate rows of a selection's packed-key range, ascending.
+// readAggregateRows reads the aggregate rows of a table partition in a selection's partition_id and
+// packed-key ranges, ascending. A week spread's NULL days read as 0.
 func (table *PgTable) readAggregateRows(frame *dataframe.Frame, partition int64, selection dataframe.Selection) ([]dataframe.AggregateRow, error) {
 	pool, err := sharedConnection()
 	if err != nil {
 		return nil, err
 	}
 	sumColumns := aggregateSumColumns(frame)
+	selectedSums := quotedNames(sumColumns)
+	if frame.UsesWeekSpread {
+		coalescedSums := make([]string, len(sumColumns))
+		for position, sumColumn := range sumColumns {
+			coalescedSums[position] = "COALESCE(" + quoteName(sumColumn) + ", 0)"
+		}
+		selectedSums = strings.Join(coalescedSums, ", ")
+	}
+	fromPartition, toPartition := frame.PartitionRange(partition, selection)
 	fromKey, toKey := frame.PackedKeyRange(selection)
-	rows, err := queryStatement(pool, context.Background(), fmt.Sprintf(`SELECT "packed_key", %s, "updated" FROM %s WHERE "partition_id" = ? AND "packed_key" BETWEEN ? AND ? ORDER BY "packed_key"`,
-		quotedNames(sumColumns), table.dataFrames.aggregateTables[frame.Index].qualifiedName()), partition, fromKey, toKey)
+	rows, err := queryStatement(pool, context.Background(), fmt.Sprintf(`SELECT "partition_id", "packed_key", %s, "updated" FROM %s WHERE "partition_id" BETWEEN ? AND ? AND "packed_key" BETWEEN ? AND ? ORDER BY "partition_id", "packed_key"`,
+		selectedSums, table.dataFrames.aggregateTables[frame.Index].qualifiedName()), fromPartition, toPartition, fromKey, toKey)
 	if err != nil {
 		return nil, fmt.Errorf("table %q frame %q: reading its aggregate rows: %w", table.Name, frame.Name, err)
 	}
@@ -348,7 +399,7 @@ func (table *PgTable) readAggregateRows(frame *dataframe.Frame, partition int64,
 	aggregateRows := []dataframe.AggregateRow{}
 	for rows.Next() {
 		row := dataframe.AggregateRow{Sums: make([]int64, len(sumColumns))}
-		targets := []any{&row.PackedKey}
+		targets := []any{&row.Partition, &row.PackedKey}
 		for position := range row.Sums {
 			targets = append(targets, &row.Sums[position])
 		}
@@ -389,11 +440,15 @@ func (table *PgTable) readFrameChanged(request db.FrameRequest, heldGeneration, 
 	return dataframe.AppendChangedFiles(nil, answer), nil
 }
 
-// setFrameRowKey sets the frame's Keys and Rows columns of the key record. A ToFrames frame names a
-// frame struct's fields, not the record's: its rows leave the key empty.
+// setFrameRowKey sets the frame's Keys, Rows and Part columns of the key record. A ToFrames frame
+// names a frame struct's fields, not the record's: its rows leave the key empty.
 func (table *PgTable) setFrameRowKey(frame *dataframe.Frame, keyPointer unsafe.Pointer, row dataframe.Row) {
 	if frame.IsProjected {
 		return
+	}
+	if frame.Part != nil {
+		column := table.ColumnsMap[frame.Part.FieldName]
+		column.SetValue(keyPointer, db.CoerceManagedInteger(column, row.Part))
 	}
 	for keyIndex, key := range frame.Keys {
 		column := table.ColumnsMap[key.FieldName]
@@ -470,7 +525,9 @@ func (table *PgTable) rebuildFrameAggregates(partition *int64, frameIndexes []in
 		for _, frameIndex := range frameIndexes {
 			statement, args := "DELETE FROM "+info.aggregateTables[frameIndex].qualifiedName(), []any{}
 			if partition != nil {
-				statement, args = statement+` WHERE "partition_id" = ?`, []any{*partition}
+				// A frame with a Part keeps the table partition across a range of partition_id.
+				fromPartition, toPartition := info.frames.Frames[frameIndex].PartitionsOf(*partition)
+				statement, args = statement+` WHERE "partition_id" BETWEEN ? AND ?`, []any{fromPartition, toPartition}
 			}
 			if err := transaction.queue(statement, args...); err != nil {
 				return err
@@ -499,11 +556,8 @@ func (table *PgTable) rebuildFrameAggregates(partition *int64, frameIndexes []in
 				recordLines, err := info.frames.LinesOf(record)
 				for _, frameIndex := range frameIndexes {
 					frame := &info.frames.Frames[frameIndex]
-					if deltas[frameIndex][recordPartition] == nil {
-						deltas[frameIndex][recordPartition] = map[int64][]int64{}
-					}
 					if err == nil {
-						err = frame.AddLines(deltas[frameIndex][recordPartition], recordLines[frameIndex], 1)
+						err = frame.AddLines(deltas[frameIndex], recordPartition, recordLines[frameIndex], 1)
 					}
 					if err != nil {
 						panic(fmt.Errorf("table %q frame %q: rebuilding its aggregate rows: %w", table.Name, frame.Name, err))

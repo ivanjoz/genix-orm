@@ -476,6 +476,98 @@ A ToFrames frame passes `Projection: dataframe.ProjectionOf(method)` instead of 
 - A ToFrames frame's rows read back with an empty `FrameRow.Key` (its columns are not the
   record's); its Keys are filtered by the record column of the same field name.
 
+### 8.1 Part and week spread (SQL drivers only)
+
+pgdriver and mariadbdriver keep a frame in an aggregate table (`aggregate_table.go`), and there a
+frame may move one integer column out of the packed key into `partition_id`:
+
+```go
+type ProductStockDailyFrame struct {
+    Date      int16 `frame:"part,13"`  // partition_id = CompanyID << 13 | the week of Date
+    SiteID    int16 `frame:"key"`
+    ProductID int32 `frame:"row,20"`
+    Units     int32 `frame:"sum"`      // an int32 sum is an INT column, 7 of them with the spread
+}
+
+DataFrames: []db.DataFrame{{Name: "product-stock-daily", UseWeekSpread: true, ToFrames: …}}
+```
+
+- **`Part`** (`db.DataFrame.Part`, or `frame:"part,<bits>"`): `partition_id = partition << bits |
+  value`. Every read needs an Equals or a Between on it (a range of `partition_id`), and the rows
+  carry it in `Row.Part`. A frame with a Part may have no Keys. A `ReadChanged` file is one Part value
+  and Keys value, named by the Part then the Keys (`FileKeysOf`), so a Part range is one request and
+  a day Part without Keys serves a file per day. FrameSQL reads the Part as the frame's leading key
+  (`SelectionOfLeadingPart`, `WithLeadingPart`; mariadbdriver only).
+- **`UseInt64Part`**: `partition_id` is a BIGINT. Without it the partition and the Part share 31 bits.
+- **`UseWeekSpread`**: the Part is an int16 UnixDay and the partition holds its epoch week,
+  `(day + 3) / 7` (Monday first). Each sum becomes 7 nullable columns `<sum>_1 … <sum>_7`; a day that
+  nothing moved stays NULL. Reads still answer one row per day.
+- A sum of an integer field that fits an int32 is an INT column; floats, wider integers and the
+  record count are BIGINT. A sum past the INT range fails its write.
+
+scylla, dynamo and obdriver refuse a frame with a Part when the schema compiles.
+
+### 8.2 File marks (mariadbdriver)
+
+mariadbdriver keeps no `updated` in the aggregate rows. A side table `<table>__agg_<frame>__files`
+holds one row per file, `(partition_id, part, file_key) → updated`: the table partition, the Part
+value (the day with a week spread; 0 without a Part) and the Keys packed (0 without Keys). See
+`file_marks.go`.
+
+- **Write**, in the record's transaction: upsert the aggregate rows, delete the touched ones whose
+  sums net to zero, then mark the files the deltas move (`TouchedFiles`; with a week spread only the
+  days moved). The marks are read first without a lock: a mark already at the write's moment is left
+  alone, a stale one moves by `UPDATE … WHERE updated < ?`, a missing one is inserted.
+- **ReadChanged**: read the marks of the selection (one row per file), decide there which files the
+  client must receive (`PlanChangedFiles`), then read only those files' aggregate rows
+  (`AggregateRangesOf`) and answer (`ChangedFilesOfPlan`). A client whose copies are current costs one
+  read of the marks and no aggregate row.
+- **Rebuild** deletes the marks with the rows and marks every rebuilt file anew.
+- **File cache** (`db.DataFrame.UseFileCache`): a side table `<table>__agg_<frame>__files_cache`,
+  `(partition_id, part, file_key) → built_updated, data`: the encoded file (empty for no rows) and the
+  mark's `updated` it was built at. ReadChanged reads `built_updated` with the marks (LEFT JOIN), serves
+  a file whose `built_updated = updated` from `data` without reading its rows, and keeps a file it
+  built once its mark is older than `TargetLag` (`IsCacheable`), by `INSERT … SELECT` from the mark
+  `WHERE updated = <the mark read>` (a consistent read under read committed: no lock on the mark), so a
+  file changed meanwhile is not labelled current. A write moves `updated`, which retires the copy, and
+  never touches the cache table. Today's files, still changing, are not rewritten on every read. A
+  failed save only logs. Deploy empties a cache whose frame changed shape (`_frame_shapes`).
+
+pgdriver keeps an `updated` per aggregate row and answers ReadChanged from a scan of the whole
+selection (`ChangedFilesOfAggregate`).
+
+### 8.3 Derived frames (mariadbdriver)
+
+A derived frame is read from another frame of the table instead of stored: no lines, no aggregate
+table, no marks, nothing on the write path (`derived.go`). It narrows a frame for one consumer: fewer
+sums, narrower types, smaller files to cache and send.
+
+```go
+type SaleQuantityFrame struct {
+    Date         int16 `frame:"part,13"` // the source's Part: same field name, type and width
+    ProductID    int32 `frame:"row"`
+    SoldQuantity int32 `frame:"sum"`
+}
+{Name: "sale-quantity", DerivedFrom: "sale-summary", Version: 1, UseFileCache: true,
+    Derive: db.DeriveFrame(func(source *SaleSummaryFrame, derived *SaleQuantityFrame) bool {
+        derived.ProductID = source.ProductID
+        derived.SoldQuantity = int32(math.Round(source.SoldQuantity))
+        return derived.SoldQuantity != 0 // false leaves the row out
+    })}
+```
+
+- **Source**: a stored ToFrames frame of the same table; `Derive` takes its frame struct.
+- **Part and Keys** are the source's (same field names, types and widths), filled before `Derive` runs
+  and kept whatever it writes: a derived file is one source file, so it changes exactly when the
+  source file does and reads the source's marks. Its week spread is the source's.
+- **Rows** may drop source Rows: the derived rows landing on the same Part, Keys and Rows are summed.
+  Each source row is derived on its own, then summed, so a rounding `Derive` rounds per source row.
+- **ReadChanged only**: FrameSQL and `Exec` refuse it. The read plans over the source's marks, reads
+  the source's aggregate rows of the files to send, and encodes them with the derived columns.
+- **Generation** (its `AggregateShape`): its own layout, its `Version` and its source's shape. Bump
+  `Version` when `Derive`'s logic changes; deploy then empties its file cache.
+- pgdriver, obdriver and scylla refuse a derived frame when the schema compiles.
+
 ## 9. What a backend provides
 
 ### The file store (`utils.FileStore`)
