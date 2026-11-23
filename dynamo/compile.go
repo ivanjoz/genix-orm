@@ -80,6 +80,8 @@ type tableMeta struct {
 	autoinc    *autoincConfig          // nil unless the schema sets UseAutoincrement
 	cacheByIDs *cacheByIDsConfig       // nil unless the schema sets CacheByIDs
 	textSearch *textSearchMeta         // nil unless the schema declares TextSearch
+	// compressZstd: the "d" blob is zstd(colbin) instead of colbin (Schema.CompressZstd, blob.go).
+	compressZstd bool
 	// The managed fields (delta.go): Version, on every table, and Updated, nil without one.
 	version *colAccessor
 	updated *keyCol
@@ -276,6 +278,7 @@ func buildTableMeta(schema Schema, recordType reflect.Type) *tableMeta {
 			recordType.Name(), pkDigits, maxNumericKeyDigits))
 	}
 
+	meta.compressZstd = schema.CompressZstd
 	if schema.UseAutoincrement {
 		meta.autoinc = resolveAutoincrement(schema, recordType, accessors, meta.tableID)
 	}

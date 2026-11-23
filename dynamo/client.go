@@ -8,8 +8,6 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/ivanjoz/colbin"
-
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -106,9 +104,9 @@ func (m *tableMeta) marshalItem(ptr unsafe.Pointer, record any) (map[string]type
 	if err := m.checkFrameValues(ptr); err != nil {
 		return nil, err
 	}
-	blob, err := colbin.Marshal(record)
+	blob, err := m.encodeBlob(record)
 	if err != nil {
-		return nil, fmt.Errorf("db: colbin marshaling %s: %w", m.recordType.Name(), err)
+		return nil, err
 	}
 	item := m.keyOnly(ptr)
 	item[dataColumn] = &types.AttributeValueMemberB{Value: blob}
@@ -130,8 +128,8 @@ func (m *tableMeta) unmarshalItem(item map[string]types.AttributeValue, dst any)
 	if !ok {
 		return fmt.Errorf("db: %s item is missing binary column %q", m.recordType.Name(), dataColumn)
 	}
-	if err := colbin.Unmarshal(blob.Value, dst); err != nil {
-		return fmt.Errorf("db: colbin unmarshaling %s: %w", m.recordType.Name(), err)
+	if err := m.decodeBlob(blob.Value, dst); err != nil {
+		return err
 	}
 	if _, hasVersion := item[versionColumn]; hasVersion && m.version != nil {
 		m.version.setI64(reflect.ValueOf(dst).UnsafePointer(), numberAttrValue(item, versionColumn))

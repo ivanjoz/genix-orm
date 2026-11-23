@@ -135,7 +135,12 @@ var errAmbiguousBlob = errors.New("both colbin versions read it, as different re
 // reencodeBlob returns storedBlob encoded by the current colbin, or nil when it already is.
 // The re-encoded blob must decode back to the very record the legacy decoder read: a blob that
 // does not round-trip is reported, never written.
-func (m *tableMeta) reencodeBlob(storedBlob []byte, decodeLegacy func(data []byte, dst any) error) ([]byte, error) {
+func (m *tableMeta) reencodeBlob(storedItemBlob []byte, decodeLegacy func(data []byte, dst any) error) ([]byte, error) {
+	// On a CompressZstd table the colbin change is carried on the decompressed bytes.
+	storedBlob, err := m.decompressBlob(storedItemBlob)
+	if err != nil {
+		return nil, err
+	}
 	currentRecord := reflect.New(m.recordType).Interface()
 	legacyRecord := reflect.New(m.recordType).Interface()
 	legacyErr := decodeLegacy(storedBlob, legacyRecord)
@@ -167,6 +172,9 @@ func (m *tableMeta) reencodeBlob(storedBlob []byte, decodeLegacy func(data []byt
 	}
 	if !reflect.DeepEqual(decodedBack, legacyRecord) {
 		return nil, fmt.Errorf("the re-encoded blob decodes to a different record")
+	}
+	if m.compressZstd {
+		reencodedBlob = zstdBlobEncoder.EncodeAll(reencodedBlob, nil)
 	}
 	return reencodedBlob, nil
 }

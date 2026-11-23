@@ -245,6 +245,11 @@ type Schema struct {
 	// db.SetTextSearchBackend (textsearch.go). Its Keys are one integer column, the document ID.
 	TextSearch *TextSearch
 
+	// CompressZstd stores the record's "d" blob compressed with zstd (blob.go). Worth it for tables
+	// holding large text (logs, documents); it costs CPU on every read and write. Every stored blob of
+	// the entity must then be compressed: switching it on an existing table needs its data rewritten.
+	CompressZstd bool
+
 	// UseAutoincrement makes the ORM assign the record's integer "ID" field
 	// automatically on Put/PutMany when it is still zero. IDs come from a
 	// per-entity sequence kept in the shared table and reserved atomically, so

@@ -287,6 +287,17 @@ d  = the record blob, only with FullCopy
   them. Records written before the index was declared have no row: re-`Put` them
   once.
 
+## zstd-compressed records (`blob.go`)
+
+`Schema.CompressZstd: true` stores the record's `d` blob as zstd(colbin) instead of colbin. Every
+read and write path goes through `encodeBlob` / `decodeBlob`, so nothing else changes: keys,
+indexes, `Modify`, the write cache and `ReprocessBlobs` work the same. Use it for tables of large,
+repetitive text (logs, documents), where it shrinks items ~10x; it costs CPU on every read and write.
+
+- The encoding is deterministic, so `Modify` still detects an unchanged record by comparing blobs.
+- All of an entity's blobs must match the flag: switching it on an existing table needs its data
+  rewritten. There is no fallback that reads the other format.
+
 ## Auto-increment IDs (`sequence.go`)
 
 Set two fields on the schema and the ORM assigns the record's integer `ID` on

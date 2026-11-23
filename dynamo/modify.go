@@ -14,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/ivanjoz/colbin"
 
 	"github.com/ivanjoz/genix-orm/utils"
 )
@@ -200,8 +199,8 @@ func (r *repoCore) storedVersionsForWrite(client *dynamodb.Client, ptrs []unsafe
 			continue
 		}
 		recordPtr := r.meta.newRecord()
-		if err := colbin.Unmarshal(storedBlob, r.meta.recordPointer(recordPtr)); err != nil {
-			return nil, fmt.Errorf("db: colbin unmarshaling %s: %w", r.meta.recordType.Name(), err)
+		if err := r.meta.decodeBlob(storedBlob, r.meta.recordPointer(recordPtr)); err != nil {
+			return nil, err
 		}
 		r.meta.version.setI64(recordPtr, expectedVersions[i])
 		storedByKey[recordKey] = storedRecord{ptr: recordPtr, changelog: storedChangelog}
@@ -296,9 +295,9 @@ func (r *repoCore) modify(keyPtr unsafe.Pointer, change func(recordPtr unsafe.Po
 			rememberStoredItems([]map[string]types.AttributeValue{out.Item})
 		}
 		storedVersion := int64(0)
-		unchangedBlob, err := colbin.Marshal(r.meta.recordPointer(keyPtr))
+		unchangedBlob, err := r.meta.encodeBlob(r.meta.recordPointer(keyPtr))
 		if err != nil {
-			return nil, fmt.Errorf("db: colbin marshaling %s: %w", recordName, err)
+			return nil, err
 		}
 		if exists {
 			if err := r.meta.unmarshalItem(out.Item, r.meta.recordPointer(recordPtr)); err != nil {
@@ -314,9 +313,9 @@ func (r *repoCore) modify(keyPtr unsafe.Pointer, change func(recordPtr unsafe.Po
 		if r.meta.recordKey(recordPtr) != targetKey {
 			return nil, fmt.Errorf("db: %s Modify of %s changed the record's Keys", recordName, targetKey)
 		}
-		changedBlob, err := colbin.Marshal(r.meta.recordPointer(recordPtr))
+		changedBlob, err := r.meta.encodeBlob(r.meta.recordPointer(recordPtr))
 		if err != nil {
-			return nil, fmt.Errorf("db: colbin marshaling %s: %w", recordName, err)
+			return nil, err
 		}
 		if bytes.Equal(changedBlob, unchangedBlob) {
 			if !exists {
