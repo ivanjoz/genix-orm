@@ -3,6 +3,7 @@ package mariadbdriver
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // Package-level operations the backend facade calls (docs/OCEANBASE_PLAN.md §12). Sequences live in
@@ -33,7 +34,10 @@ func WipePartition(namespace string, tableID int16, partition int64) error {
 	for _, spec := range append([]tableSpec{wipedTable.mainTable}, wipedTable.sideTables...) {
 		isAggregateTable := wipedTable.dataFrames != nil && slices.ContainsFunc(wipedTable.dataFrames.aggregateTables,
 			func(aggregateTable tableSpec) bool { return aggregateTable.name == spec.name })
-		if !isAggregateTable {
+		// A shared frame's marks and cache also serve the other tables writing it: the rebuild that
+		// follows a wipe deletes this table's rows and stamps them.
+		isSharedFrameTable := strings.HasPrefix(spec.name, sharedFrameTablePrefix)
+		if !isAggregateTable && !isSharedFrameTable {
 			statements = append(statements, fmt.Sprintf("DELETE FROM %s WHERE %s = ?", spec.qualifiedName(), quoteName(spec.primaryKey[0])))
 		}
 	}

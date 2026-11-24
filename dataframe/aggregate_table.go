@@ -364,8 +364,12 @@ func (frame *Frame) RowsOfAggregate(aggregateRows []AggregateRow, selection Sele
 // AggregateShape names an aggregate table's layout: the frame's Shape (its Part included), its
 // packed-key widths and its sums' widths, which pick INT or BIGINT columns. A driver rebuilds the
 // table when it changes.
-func (frame *Frame) AggregateShape() string {
-	layout := frame.Shape
+func (frame *Frame) AggregateShape() string { return frame.aggregateShapeOf(frame.Shape) }
+
+// aggregateShapeOf is AggregateShape over a given frame Shape: a shared frame's layout shape is its
+// Shape at the layout Version.
+func (frame *Frame) aggregateShapeOf(shape string) string {
+	layout := shape
 	for _, column := range frame.keyColumns() {
 		layout += "|" + strconv.Itoa(column.Bits)
 	}

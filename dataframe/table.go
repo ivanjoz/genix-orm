@@ -30,8 +30,8 @@ const (
 	FloatScale = 1e6
 	// MaxMagnitude bounds every value of a line, so the sums of a file stay far from overflowing.
 	MaxMagnitude = 1 << 60
-	// MaxRowColumns bounds a frame's Rows: a row is named by up to 3 values (rowKey).
-	MaxRowColumns = 3
+	// MaxRowColumns bounds a frame's Rows: a row is named by up to 4 values (rowKey).
+	MaxRowColumns = 4
 )
 
 var frameNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
@@ -102,6 +102,9 @@ type Spec struct {
 	// the Derivation's frame struct.
 	DerivedFrom string
 	Derivation  *Derivation
+	// Shared makes the frame one table's part of a frame several tables write (shared.go). Only a frame
+	// declared by ToFrames.
+	Shared *SharedSpec
 }
 
 // Frame is one compiled frame.
@@ -134,7 +137,9 @@ type Frame struct {
 	Folder   string // dtf/<table id>/<name>/, a folder per partition in it
 	// Source is a derived frame's source frame (derived.go), nil for a stored frame. Index is then its
 	// position in Table.DerivedFrames.
-	Source     *Frame
+	Source *Frame
+	// Shared is set on a table's part of a frame several tables write (shared.go), nil otherwise.
+	Shared     *SharedFrame
 	derivation *Derivation
 	// projection is a projected frame's compiled ToFrames, which a derived frame reads its source
 	// rows through.
@@ -217,6 +222,13 @@ func Compile(tableName string, tableID uint64, specs []Spec) (*Table, error) {
 		}
 		frame.Shape = shapeOf(frame, spec.Version)
 		frame.shapeTag = uint16(crc32.ChecksumIEEE([]byte(frame.Shape)))
+		if spec.Shared != nil {
+			shared, err := compileShared(frame, spec)
+			if err != nil {
+				return nil, fmt.Errorf("dataframe: %s frame %q %w", tableName, spec.Name, err)
+			}
+			frame.Shared = shared
+		}
 		if slices.ContainsFunc(table.Frames, func(earlier Frame) bool { return earlier.shapeTag == frame.shapeTag }) {
 			return nil, fmt.Errorf("dataframe: %s frame %q has the changelog tag of another frame: bump its Version", tableName, spec.Name)
 		}
@@ -341,7 +353,7 @@ func (frame *Frame) checkLine(line Line) error {
 			return errors.New("takes no negative Keys, Rows or Part value")
 		}
 	}
-	return nil
+	return frame.checkOwnedLine(line)
 }
 
 // lineReader makes the frame's lineReader, its errors naming the table and the frame.

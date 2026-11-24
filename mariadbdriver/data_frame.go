@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -100,10 +101,14 @@ func configureDataFrames(table *MariaTable, schema db.TableSchema, schemaStruct 
 	}
 	specs := make([]dataframe.Spec, len(schema.DataFrames))
 	for specIndex, declared := range schema.DataFrames {
+		declared, err := declared.ResolveShared(table.Name)
+		if err != nil {
+			fail("%v", err)
+		}
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
 			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames,
 			UseInt64Part: declared.UseInt64Part, UseWeekSpread: declared.UseWeekSpread, UseFileCache: declared.UseFileCache,
-			DerivedFrom: declared.DerivedFrom, Derivation: declared.Derive}
+			DerivedFrom: declared.DerivedFrom, Derivation: declared.Derive, Shared: declared.SharedSpec()}
 		// A derived frame takes its columns from its Derive struct and its source.
 		if declared.ToFrames != nil || declared.DerivedFrom != "" || declared.Derive != nil {
 			continue
@@ -246,15 +251,28 @@ func aggregateTableSpec(database, tableName string, frame *dataframe.Frame) tabl
 		}
 		columns = append(columns, columnSpec{sumColumnName, sumType, !frame.UsesWeekSpread})
 	}
-	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_")),
+	return tableSpec{database: database, name: frameTableBase(tableName, frame),
 		columns: columns, primaryKey: []string{"partition_id", "packed_key"}}
+}
+
+// sharedFrameTablePrefix starts the tables of a shared frame, which belong to no table.
+const sharedFrameTablePrefix = "__frame_"
+
+// frameTableBase is the name a frame's tables start with: `<table>__agg_<frame>`, or
+// `__frame_<frame>` for a frame several tables write (dataframe/shared.go).
+func frameTableBase(tableName string, frame *dataframe.Frame) string {
+	frameName := strings.ReplaceAll(frame.Name, "-", "_")
+	if frame.Shared != nil {
+		return boundedIdentifier(sharedFrameTablePrefix + frameName)
+	}
+	return boundedIdentifier(tableName + "__agg_" + frameName)
 }
 
 // fileMarksTableSpec is a frame's file marks table: per table partition, Part value (0 without a Part)
 // and file key (the packed Keys, 0 without Keys), the SUnixTime the file last changed. Its layout
 // never depends on the frame, so deploy homologates it as any side table.
 func fileMarksTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
-	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_") + "__files"),
+	return tableSpec{database: database, name: boundedIdentifier(frameTableBase(tableName, frame) + "__files"),
 		columns:    []columnSpec{{"partition_id", "INT", true}, {"part", "BIGINT", true}, {"file_key", "BIGINT", true}, {"updated", "INT", true}},
 		primaryKey: []string{"partition_id", "part", "file_key"}}
 }
@@ -266,7 +284,7 @@ func fileMarksTableSpec(database, tableName string, frame *dataframe.Frame) tabl
 // caches its own files over its source's marks. InnoDB, as every table: MariaDB cannot drop the redo
 // log of one table.
 func fileCacheTableSpec(database, tableName string, frame *dataframe.Frame) tableSpec {
-	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_") + "__files_cache"),
+	return tableSpec{database: database, name: boundedIdentifier(frameTableBase(tableName, frame) + "__files_cache"),
 		columns: []columnSpec{{"partition_id", "INT", true}, {"part", "BIGINT", true}, {"file_key", "BIGINT", true},
 			{"built_updated", "INT", true}, {"data", "LONGBLOB", true}},
 		primaryKey: []string{"partition_id", "part", "file_key"}}
@@ -864,47 +882,127 @@ func (table *MariaTable) deployFrameAggregates(pool *sql.DB) error {
 	shapesTable := frameShapesTableSpec(table.Namespace).qualifiedName()
 	for frameIndex := range table.dataFrames.frames.Frames {
 		frame := &table.dataFrames.frames.Frames[frameIndex]
-		aggregateTable := table.dataFrames.aggregateTables[frameIndex].name
-		var storedShape string
-		err := pool.QueryRowContext(context.Background(), "SELECT `shape` FROM "+shapesTable+" WHERE `aggregate_table` = ?", aggregateTable).Scan(&storedShape)
-		if err == nil && storedShape == aggregateTableShape(frame) {
+		aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
+		if frame.Shared != nil {
+			if err := table.deploySharedFrame(pool, shapesTable, frameIndex); err != nil {
+				return err
+			}
 			continue
 		}
-		// Recreated, not altered: a removed or renamed sum column would stay behind as NOT NULL.
-		fmt.Printf("mariadbdriver deploy: rebuilding %q (frame %q)\n", aggregateTable, frame.Name)
-		aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
-		if err := executeDeployStatements(pool, []string{"DROP TABLE IF EXISTS " + aggregateSpec.qualifiedName()}); err != nil {
+		storedShape, err := storedFrameShape(pool, shapesTable, aggregateSpec.name)
+		if err != nil {
 			return err
 		}
-		if _, _, err := homologateTable(pool, aggregateSpec, nil); err != nil {
+		if storedShape == aggregateTableShape(frame) {
+			continue
+		}
+		fmt.Printf("mariadbdriver deploy: rebuilding %q (frame %q)\n", aggregateSpec.name, frame.Name)
+		if err := recreateAggregateTable(pool, aggregateSpec); err != nil {
 			return err
 		}
 		if err := table.rebuildFrameAggregates(nil, []int{frameIndex}); err != nil {
 			return err
 		}
-		if _, err := pool.ExecContext(context.Background(), "INSERT INTO "+shapesTable+" (`aggregate_table`, `shape`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `shape` = VALUES(`shape`)",
-			aggregateTable, aggregateTableShape(frame)); err != nil {
+		if err := recordFrameShape(pool, shapesTable, aggregateSpec.name, aggregateTableShape(frame)); err != nil {
 			return fmt.Errorf("table %q frame %q: recording its shape: %w", table.Name, frame.Name, err)
 		}
 	}
 	// A file cache of another shape is emptied: a derived frame's files change with its Derive (its
-	// Version) while its source's marks stay, so its cached files would still match them.
+	// Version) while its source's marks stay, so its cached files would still match them. A shared
+	// frame's cache follows its layout: a table refilling its rows marks every file again, which makes
+	// its cached copies stale anyway.
 	for _, frame := range table.dataFrames.cachedFrames() {
 		cacheTable := table.dataFrames.fileCacheTables[frame.Name]
-		var storedShape string
-		err := pool.QueryRowContext(context.Background(), "SELECT `shape` FROM "+shapesTable+" WHERE `aggregate_table` = ?", cacheTable.name).Scan(&storedShape)
-		if err == nil && storedShape == frame.AggregateShape() {
+		cacheShape := frame.AggregateShape()
+		if frame.Shared != nil {
+			cacheShape = frame.Shared.LayoutShape
+		}
+		storedShape, err := storedFrameShape(pool, shapesTable, cacheTable.name)
+		if err != nil {
+			return err
+		}
+		if storedShape == cacheShape {
 			continue
 		}
 		if _, err := pool.ExecContext(context.Background(), "DELETE FROM "+cacheTable.qualifiedName()); err != nil {
 			return fmt.Errorf("table %q frame %q: emptying its file cache: %w", table.Name, frame.Name, err)
 		}
-		if _, err := pool.ExecContext(context.Background(), "INSERT INTO "+shapesTable+" (`aggregate_table`, `shape`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `shape` = VALUES(`shape`)",
-			cacheTable.name, frame.AggregateShape()); err != nil {
+		if err := recordFrameShape(pool, shapesTable, cacheTable.name, cacheShape); err != nil {
 			return fmt.Errorf("table %q frame %q: recording its file cache shape: %w", table.Name, frame.Name, err)
 		}
 	}
 	return nil
+}
+
+// deploySharedFrame keeps a shared frame's two shapes (dataframe/shared.go): its layout, under the
+// aggregate table's name, and each table's, under "<aggregate table>:<table>". A new layout recreates
+// the aggregate table and forgets every table's shape, so each one refills its rows as it deploys; a
+// table whose ToFrames changed (its Version) refills only its own rows.
+func (table *MariaTable) deploySharedFrame(pool *sql.DB, shapesTable string, frameIndex int) error {
+	frame := &table.dataFrames.frames.Frames[frameIndex]
+	aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
+	layoutShape := frame.Shared.LayoutShape + "-file-marks"
+	storedLayout, err := storedFrameShape(pool, shapesTable, aggregateSpec.name)
+	if err != nil {
+		return err
+	}
+	if storedLayout != layoutShape {
+		fmt.Printf("mariadbdriver deploy: recreating shared %q\n", aggregateSpec.name)
+		if err := recreateAggregateTable(pool, aggregateSpec); err != nil {
+			return err
+		}
+		// '_' is a LIKE wildcard: escaped, the pattern matches this table's members only.
+		membersPattern := strings.ReplaceAll(aggregateSpec.name, "_", `\_`) + ":%"
+		if _, err := pool.ExecContext(context.Background(), "DELETE FROM "+shapesTable+" WHERE `aggregate_table` LIKE ?", membersPattern); err != nil {
+			return fmt.Errorf("shared frame %q: forgetting its tables' shapes: %w", frame.Name, err)
+		}
+		if err := recordFrameShape(pool, shapesTable, aggregateSpec.name, layoutShape); err != nil {
+			return fmt.Errorf("shared frame %q: recording its layout: %w", frame.Name, err)
+		}
+	}
+	memberKey := aggregateSpec.name + ":" + table.Name
+	storedMemberShape, err := storedFrameShape(pool, shapesTable, memberKey)
+	if err != nil {
+		return err
+	}
+	if storedMemberShape == aggregateTableShape(frame) {
+		return nil
+	}
+	fmt.Printf("mariadbdriver deploy: refilling %q's rows of shared %q\n", table.Name, aggregateSpec.name)
+	if err := table.rebuildFrameAggregates(nil, []int{frameIndex}); err != nil {
+		return err
+	}
+	if err := recordFrameShape(pool, shapesTable, memberKey, aggregateTableShape(frame)); err != nil {
+		return fmt.Errorf("table %q shared frame %q: recording its shape: %w", table.Name, frame.Name, err)
+	}
+	return nil
+}
+
+// recreateAggregateTable drops and creates an aggregate table. Recreated, not altered: a removed or
+// renamed sum column would stay behind as NOT NULL.
+func recreateAggregateTable(pool *sql.DB, aggregateSpec tableSpec) error {
+	if err := executeDeployStatements(pool, []string{"DROP TABLE IF EXISTS " + aggregateSpec.qualifiedName()}); err != nil {
+		return err
+	}
+	_, _, err := homologateTable(pool, aggregateSpec, nil)
+	return err
+}
+
+// storedFrameShape is the shape `_frame_shapes` records under key, "" when none.
+func storedFrameShape(pool *sql.DB, shapesTable, key string) (string, error) {
+	var storedShape string
+	err := pool.QueryRowContext(context.Background(), "SELECT `shape` FROM "+shapesTable+" WHERE `aggregate_table` = ?", key).Scan(&storedShape)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return storedShape, err
+}
+
+// recordFrameShape records a shape in `_frame_shapes` under key.
+func recordFrameShape(pool *sql.DB, shapesTable, key, shape string) error {
+	_, err := pool.ExecContext(context.Background(), "INSERT INTO "+shapesTable+" (`aggregate_table`, `shape`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `shape` = VALUES(`shape`)",
+		key, shape)
+	return err
 }
 
 // rebuildFrameAggregates recomputes the aggregate rows of the given frames from the records: of one
@@ -924,21 +1022,36 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 		if err := transaction.lockTables("LOCK TABLES " + strings.Join(lockedTables, " WRITE, ") + " WRITE, " + table.qualifiedName() + " READ"); err != nil {
 			return err
 		}
+		updated := db.ManagedUnixTime()
 		for _, frameIndex := range frameIndexes {
-			statement, args := "DELETE FROM "+info.aggregateTables[frameIndex].qualifiedName(), []any{}
+			frame := &info.frames.Frames[frameIndex]
+			conditions, args := []string{}, []any{}
 			if partition != nil {
 				// A frame with a Part keeps the table partition across a range of partition_id.
-				fromPartition, toPartition := info.frames.Frames[frameIndex].PartitionsOf(*partition)
-				statement, args = statement+" WHERE `partition_id` BETWEEN ? AND ?", []any{fromPartition, toPartition}
+				fromPartition, toPartition := frame.PartitionsOf(*partition)
+				conditions, args = append(conditions, "`partition_id` BETWEEN ? AND ?"), append(args, fromPartition, toPartition)
+			}
+			// A shared frame's table holds other tables' rows too: only this table's go.
+			if frame.Shared != nil {
+				conditions = append(conditions, ownedRowsCondition(frame))
+			}
+			statement := "DELETE FROM " + info.aggregateTables[frameIndex].qualifiedName()
+			if len(conditions) > 0 {
+				statement += " WHERE " + strings.Join(conditions, " AND ")
 			}
 			if err := transaction.queue(statement, args...); err != nil {
 				return err
 			}
 			// The marks go too: a held file the rebuild leaves without rows has no mark, so a client is
-			// answered it empty; every rebuilt file is marked anew below.
+			// answered it empty; every rebuilt file is marked anew below. A shared frame's marks also
+			// mark the other tables' files, so they stay, stamped with the rebuild's moment: a client
+			// holding any file of the partition receives it again.
 			marksStatement, marksArgs := "DELETE FROM "+info.fileMarkTables[frameIndex].qualifiedName(), []any{}
+			if frame.Shared != nil {
+				marksStatement, marksArgs = "UPDATE "+info.fileMarkTables[frameIndex].qualifiedName()+" SET `updated` = ?", []any{updated}
+			}
 			if partition != nil {
-				marksStatement, marksArgs = marksStatement+" WHERE `partition_id` = ?", []any{*partition}
+				marksStatement, marksArgs = marksStatement+" WHERE `partition_id` = ?", append(marksArgs, *partition)
 			}
 			if err := transaction.queue(marksStatement, marksArgs...); err != nil {
 				return err
@@ -979,7 +1092,6 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 		if err := table.queryIntoWith(transaction, transaction.ctx, statement, args, storedColumns, sink); err != nil {
 			return err
 		}
-		updated := db.ManagedUnixTime()
 		for _, frameIndex := range frameIndexes {
 			if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex]); err != nil {
 				return err
@@ -992,8 +1104,19 @@ func (table *MariaTable) rebuildFrameAggregates(partition *int64, frameIndexes [
 	})
 }
 
-// insertRebuiltFileMarks marks every file a rebuild wrote, its marks deleted first under the table lock:
-// plain inserts, by chunks.
+// ownedRowsCondition selects the aggregate rows of a shared frame this table owns, by the OwnerRow
+// value its packed key holds (dataframe.Frame.OwnerFilter).
+func ownedRowsCondition(frame *dataframe.Frame) string {
+	shift, mask, ownedValues := frame.OwnerFilter()
+	values := make([]string, len(ownedValues))
+	for position, value := range ownedValues {
+		values[position] = strconv.FormatInt(value, 10)
+	}
+	return fmt.Sprintf("((`packed_key` >> %d) & %d) IN (%s)", shift, mask, strings.Join(values, ", "))
+}
+
+// insertRebuiltFileMarks marks every file a rebuild wrote, under the table lock, by chunks. Its marks
+// were deleted first, but a shared frame keeps the other tables' marks, already at the rebuild's moment.
 func (table *MariaTable) insertRebuiltFileMarks(transaction *writeTransaction, frameIndex int, files []dataframe.FileMark, updated int32) error {
 	marksTable := table.dataFrames.fileMarkTables[frameIndex].qualifiedName()
 	for chunkStart := 0; chunkStart < len(files); chunkStart += maxFileMarksPerStatement {
@@ -1003,7 +1126,7 @@ func (table *MariaTable) insertRebuiltFileMarks(transaction *writeTransaction, f
 			args = append(args, file.Partition, file.Part, file.FileKey, updated)
 		}
 		statement := "INSERT INTO " + marksTable + " (`partition_id`, `part`, `file_key`, `updated`) VALUES " +
-			strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(chunk)), ", ")
+			strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(chunk)), ", ") + " ON DUPLICATE KEY UPDATE `updated` = VALUES(`updated`)"
 		if err := transaction.queue(statement, args...); err != nil {
 			return fmt.Errorf("%s: inserting %d file mark(s): %w", marksTable, len(chunk), err)
 		}

@@ -48,6 +48,9 @@ type Projection struct {
 	newLineReader func() lineReader
 }
 
+// FrameType is the frame struct the ToFrames method appends.
+func (projection *Projection) FrameType() reflect.Type { return projection.frameType }
+
 // lineReader adds every line a record puts in a frame to sums, checked as LinesOf checks them, through
 // buffers it keeps from record to record. It is not safe for concurrent use.
 type lineReader func(record unsafe.Pointer, sums *lineSums) error

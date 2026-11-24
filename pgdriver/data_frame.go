@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -69,9 +70,14 @@ func configureDataFrames(table *PgTable, schema db.TableSchema, schemaStruct ref
 		if declared.DerivedFrom != "" || declared.Derive != nil {
 			fail("frame %q is derived: only mariadbdriver keeps derived frames", declared.Name)
 		}
+		declared, err := declared.ResolveShared(table.Name)
+		if err != nil {
+			fail("%v", err)
+		}
+		// UseFileCache is mariadbdriver's: a shared frame may declare it, pgdriver ignores it.
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
 			UseZeroSumsMask: declared.UseZeroSumsMask, Projection: declared.ToFrames,
-			UseInt64Part: declared.UseInt64Part, UseWeekSpread: declared.UseWeekSpread}
+			UseInt64Part: declared.UseInt64Part, UseWeekSpread: declared.UseWeekSpread, Shared: declared.SharedSpec()}
 		if declared.ToFrames != nil {
 			continue
 		}
@@ -208,8 +214,18 @@ func aggregateTableSpec(database, tableName string, frame *dataframe.Frame) tabl
 		columns = append(columns, columnSpec{sumColumnName, sumType, !frame.UsesWeekSpread})
 	}
 	columns = append(columns, columnSpec{"updated", "INTEGER", true})
-	return tableSpec{database: database, name: boundedIdentifier(tableName + "__agg_" + strings.ReplaceAll(frame.Name, "-", "_")),
+	return tableSpec{database: database, name: frameTableBase(tableName, frame),
 		columns: columns, primaryKey: []string{"partition_id", "packed_key"}}
+}
+
+// frameTableBase is a frame's aggregate table: `<table>__agg_<frame>`, or `__frame_<frame>` for a
+// frame several tables write (dataframe/shared.go).
+func frameTableBase(tableName string, frame *dataframe.Frame) string {
+	frameName := strings.ReplaceAll(frame.Name, "-", "_")
+	if frame.Shared != nil {
+		return boundedIdentifier("__frame_" + frameName)
+	}
+	return boundedIdentifier(tableName + "__agg_" + frameName)
 }
 
 // aggregateSumColumns names the summed columns of a frame's aggregate table, in its stored sums' order:
@@ -479,30 +495,113 @@ func (table *PgTable) deployFrameAggregates(pool *sql.DB) error {
 	shapesTable := frameShapesTableSpec(table.Namespace).qualifiedName()
 	for frameIndex := range table.dataFrames.frames.Frames {
 		frame := &table.dataFrames.frames.Frames[frameIndex]
-		aggregateTable := table.dataFrames.aggregateTables[frameIndex].name
-		var storedShape string
-		err := queryRowStatement(pool, context.Background(), `SELECT "shape" FROM `+shapesTable+` WHERE "aggregate_table" = ?`, aggregateTable).Scan(&storedShape)
-		if err == nil && storedShape == frame.AggregateShape() {
+		aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
+		if frame.Shared != nil {
+			if err := table.deploySharedFrame(pool, shapesTable, frameIndex); err != nil {
+				return err
+			}
 			continue
 		}
-		// Recreated, not altered: a removed or renamed sum column would stay behind as NOT NULL.
-		fmt.Printf("pgdriver deploy: rebuilding %q (frame %q)\n", aggregateTable, frame.Name)
-		aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
-		if err := executeDeployStatements(pool, []string{"DROP TABLE IF EXISTS " + aggregateSpec.qualifiedName()}); err != nil {
+		storedShape, err := storedFrameShape(pool, shapesTable, aggregateSpec.name)
+		if err != nil {
 			return err
 		}
-		if _, _, err := homologateTable(pool, aggregateSpec, nil); err != nil {
+		if storedShape == frame.AggregateShape() {
+			continue
+		}
+		fmt.Printf("pgdriver deploy: rebuilding %q (frame %q)\n", aggregateSpec.name, frame.Name)
+		if err := recreateAggregateTable(pool, aggregateSpec); err != nil {
 			return err
 		}
 		if err := table.rebuildFrameAggregates(nil, []int{frameIndex}); err != nil {
 			return err
 		}
-		if _, err := execStatement(pool, context.Background(), `INSERT INTO `+shapesTable+` ("aggregate_table", "shape") VALUES (?, ?)
-			ON CONFLICT ("aggregate_table") DO UPDATE SET "shape" = EXCLUDED."shape"`, aggregateTable, frame.AggregateShape()); err != nil {
+		if err := recordFrameShape(pool, shapesTable, aggregateSpec.name, frame.AggregateShape()); err != nil {
 			return fmt.Errorf("table %q frame %q: recording its shape: %w", table.Name, frame.Name, err)
 		}
 	}
 	return nil
+}
+
+// deploySharedFrame keeps a shared frame's two shapes (dataframe/shared.go): its layout, under the
+// aggregate table's name, and each table's, under "<aggregate table>:<table>". A new layout recreates
+// the aggregate table and forgets every table's shape, so each one refills its rows as it deploys; a
+// table whose ToFrames changed (its Version) refills only its own rows.
+func (table *PgTable) deploySharedFrame(pool *sql.DB, shapesTable string, frameIndex int) error {
+	frame := &table.dataFrames.frames.Frames[frameIndex]
+	aggregateSpec := table.dataFrames.aggregateTables[frameIndex]
+	storedLayout, err := storedFrameShape(pool, shapesTable, aggregateSpec.name)
+	if err != nil {
+		return err
+	}
+	if storedLayout != frame.Shared.LayoutShape {
+		fmt.Printf("pgdriver deploy: recreating shared %q\n", aggregateSpec.name)
+		if err := recreateAggregateTable(pool, aggregateSpec); err != nil {
+			return err
+		}
+		// '_' is a LIKE wildcard: escaped, the pattern matches this table's members only.
+		membersPattern := strings.ReplaceAll(aggregateSpec.name, "_", `\_`) + ":%"
+		if _, err := execStatement(pool, context.Background(), `DELETE FROM `+shapesTable+` WHERE "aggregate_table" LIKE ?`, membersPattern); err != nil {
+			return fmt.Errorf("shared frame %q: forgetting its tables' shapes: %w", frame.Name, err)
+		}
+		if err := recordFrameShape(pool, shapesTable, aggregateSpec.name, frame.Shared.LayoutShape); err != nil {
+			return fmt.Errorf("shared frame %q: recording its layout: %w", frame.Name, err)
+		}
+	}
+	memberKey := aggregateSpec.name + ":" + table.Name
+	storedMemberShape, err := storedFrameShape(pool, shapesTable, memberKey)
+	if err != nil {
+		return err
+	}
+	if storedMemberShape == frame.AggregateShape() {
+		return nil
+	}
+	fmt.Printf("pgdriver deploy: refilling %q's rows of shared %q\n", table.Name, aggregateSpec.name)
+	if err := table.rebuildFrameAggregates(nil, []int{frameIndex}); err != nil {
+		return err
+	}
+	if err := recordFrameShape(pool, shapesTable, memberKey, frame.AggregateShape()); err != nil {
+		return fmt.Errorf("table %q shared frame %q: recording its shape: %w", table.Name, frame.Name, err)
+	}
+	return nil
+}
+
+// recreateAggregateTable drops and creates an aggregate table. Recreated, not altered: a removed or
+// renamed sum column would stay behind as NOT NULL.
+func recreateAggregateTable(pool *sql.DB, aggregateSpec tableSpec) error {
+	if err := executeDeployStatements(pool, []string{"DROP TABLE IF EXISTS " + aggregateSpec.qualifiedName()}); err != nil {
+		return err
+	}
+	_, _, err := homologateTable(pool, aggregateSpec, nil)
+	return err
+}
+
+// ownedRowsCondition selects the aggregate rows of a shared frame this table owns, by the OwnerRow
+// value its packed key holds (dataframe.Frame.OwnerFilter).
+func ownedRowsCondition(frame *dataframe.Frame) string {
+	shift, mask, ownedValues := frame.OwnerFilter()
+	values := make([]string, len(ownedValues))
+	for position, value := range ownedValues {
+		values[position] = strconv.FormatInt(value, 10)
+	}
+	return fmt.Sprintf(`(("packed_key" >> %d) & %d) IN (%s)`, shift, mask, strings.Join(values, ", "))
+}
+
+// storedFrameShape is the shape `_frame_shapes` records under key, "" when none.
+func storedFrameShape(pool *sql.DB, shapesTable, key string) (string, error) {
+	var storedShape string
+	err := queryRowStatement(pool, context.Background(), `SELECT "shape" FROM `+shapesTable+` WHERE "aggregate_table" = ?`, key).Scan(&storedShape)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return storedShape, err
+}
+
+// recordFrameShape records a shape in `_frame_shapes` under key.
+func recordFrameShape(pool *sql.DB, shapesTable, key, shape string) error {
+	_, err := execStatement(pool, context.Background(), `INSERT INTO `+shapesTable+` ("aggregate_table", "shape") VALUES (?, ?)
+		ON CONFLICT ("aggregate_table") DO UPDATE SET "shape" = EXCLUDED."shape"`, key, shape)
+	return err
 }
 
 // rebuildFrameAggregates recomputes the aggregate rows of the given frames from the records: of one
@@ -525,15 +624,41 @@ func (table *PgTable) rebuildFrameAggregates(partition *int64, frameIndexes []in
 		if err := transaction.queue("LOCK TABLE " + strings.Join(lockedTables, ", ") + " IN EXCLUSIVE MODE"); err != nil {
 			return err
 		}
+		updated := db.ManagedUnixTime()
 		for _, frameIndex := range frameIndexes {
-			statement, args := "DELETE FROM "+info.aggregateTables[frameIndex].qualifiedName(), []any{}
+			frame := &info.frames.Frames[frameIndex]
+			aggregateTable := info.aggregateTables[frameIndex].qualifiedName()
+			partitionCondition, args := "", []any{}
 			if partition != nil {
 				// A frame with a Part keeps the table partition across a range of partition_id.
-				fromPartition, toPartition := info.frames.Frames[frameIndex].PartitionsOf(*partition)
-				statement, args = statement+` WHERE "partition_id" BETWEEN ? AND ?`, []any{fromPartition, toPartition}
+				fromPartition, toPartition := frame.PartitionsOf(*partition)
+				partitionCondition, args = `"partition_id" BETWEEN ? AND ?`, []any{fromPartition, toPartition}
+			}
+			conditions := []string{}
+			if partitionCondition != "" {
+				conditions = append(conditions, partitionCondition)
+			}
+			// A shared frame's table holds other tables' rows too: only this table's go.
+			if frame.Shared != nil {
+				conditions = append(conditions, ownedRowsCondition(frame))
+			}
+			statement := "DELETE FROM " + aggregateTable
+			if len(conditions) > 0 {
+				statement += " WHERE " + strings.Join(conditions, " AND ")
 			}
 			if err := transaction.queue(statement, args...); err != nil {
 				return err
+			}
+			// The other tables' rows of a shared frame are stamped with the rebuild's moment: a client
+			// holding a file whose rows of this table went is sent it again.
+			if frame.Shared != nil {
+				touchStatement := `UPDATE ` + aggregateTable + ` SET "updated" = ?`
+				if partitionCondition != "" {
+					touchStatement += " WHERE " + partitionCondition
+				}
+				if err := transaction.queue(touchStatement, append([]any{updated}, args...)...); err != nil {
+					return err
+				}
 			}
 		}
 		deltas := make([]map[int64]map[int64][]int64, len(info.frames.Frames))
@@ -571,7 +696,6 @@ func (table *PgTable) rebuildFrameAggregates(partition *int64, frameIndexes []in
 		if err := table.queryIntoWith(transaction, transaction.ctx, statement, args, storedColumns, sink); err != nil {
 			return err
 		}
-		updated := db.ManagedUnixTime()
 		for _, frameIndex := range frameIndexes {
 			if err := table.upsertAggregateRows(transaction, frameIndex, deltas[frameIndex], updated); err != nil {
 				return err

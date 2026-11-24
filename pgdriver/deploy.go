@@ -36,7 +36,12 @@ func Deploy(controllers ...db.Controller) error {
 		}
 		schema := pgTable.mainTable.database
 		tableSpecsBySchema[schema] = append(tableSpecsBySchema[schema], pgTable.mainTable)
-		tableSpecsBySchema[schema] = append(tableSpecsBySchema[schema], pgTable.sideTables...)
+		// A shared frame's table is every writing table's side table: homologated once.
+		for _, sideTable := range pgTable.sideTables {
+			if !slices.ContainsFunc(tableSpecsBySchema[schema], func(spec tableSpec) bool { return spec.name == sideTable.name }) {
+				tableSpecsBySchema[schema] = append(tableSpecsBySchema[schema], sideTable)
+			}
+		}
 		if pgTable.CacheByIDs && !slices.ContainsFunc(tableSpecsBySchema[schema], func(spec tableSpec) bool { return spec.name == cacheSlotsTableName }) {
 			tableSpecsBySchema[schema] = append(tableSpecsBySchema[schema], cacheSlotsTableSpec(schema))
 		}

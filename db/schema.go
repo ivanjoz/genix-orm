@@ -325,6 +325,13 @@ type DataFrame struct {
 	// Derive is the derived frame's function: db.DeriveFrame(func(source *SaleSummaryFrame, derived
 	// *SaleQuantityFrame) bool { … }).
 	Derive *dataframe.Derivation
+	// Shared makes this table one writer of a frame several tables write (db.SharedFrame): the frame
+	// takes its Name, its flags and its layout Version from it, and this table declares only its
+	// ToFrames, its Version (its ToFrames logic) and OwnedRows. mariadbdriver and pgdriver only.
+	Shared *SharedFrame
+	// OwnedRows are the values of the shared frame's OwnerRow this table writes: a line holding another
+	// value fails its write, and a rebuild of this table deletes and recomputes only its rows.
+	OwnedRows []int64
 }
 
 // DeriveFrame compiles a DataFrame.Derive function: it receives one row of the source frame (S, the

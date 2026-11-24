@@ -135,7 +135,7 @@ func TestCompileRules(t *testing.T) {
 		"a name with capitals":   {Name: "Year", Keys: []Column{yearColumn}, Rows: employeeRows, Count: true},
 		"four Keys":              {Name: "a", Keys: []Column{yearColumn, programColumn, minutesColumn, pointsColumn}, Rows: employeeRows, Count: true},
 		"no Rows":                {Name: "a", Keys: []Column{yearColumn}, Count: true},
-		"four Rows":              {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, minutesColumn, pointsColumn, employeeColumn}, Count: true},
+		"five Rows":              {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, minutesColumn, pointsColumn, employeeColumn, {FieldName: "Status", ColumnID: 7}}, Count: true},
 		"neither Sums nor Count": {Name: "a", Keys: []Column{yearColumn}, Rows: employeeRows},
 		"a float Key":            {Name: "a", Keys: []Column{hoursColumn}, Rows: employeeRows, Count: true},
 		"a float Rows column":    {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, hoursColumn}, Count: true},

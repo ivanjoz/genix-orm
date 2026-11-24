@@ -96,6 +96,9 @@ func configureDataFrames(table *ObTable, schema db.TableSchema, schemaStruct ref
 		if declared.DerivedFrom != "" || declared.Derive != nil {
 			fail("frame %q is derived: only mariadbdriver keeps derived frames", declared.Name)
 		}
+		if declared.Shared != nil {
+			fail("frame %q is shared: only mariadbdriver and pgdriver keep shared frames", declared.Shared.Name)
+		}
 		specs[specIndex] = dataframe.Spec{Name: declared.Name, Count: declared.Count, Version: declared.Version,
 			UseZeroSumsMask: declared.UseZeroSumsMask, CompactOn: declared.CompactOn, Projection: declared.ToFrames}
 		if declared.ToFrames != nil {

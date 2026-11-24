@@ -56,8 +56,8 @@ func (table *Table) compileDerived(spec Spec) (Frame, error) {
 		return Frame{}, errors.New("takes its columns from its Derivation's struct and its Part from its source: no Keys, Rows, Sums, Part, LinesOf, ToFrames, Count, UseInt64Part, UseWeekSpread or CompactOn")
 	}
 	source := table.FrameNamed(spec.DerivedFrom)
-	if source == nil || source.Source != nil || source.projection == nil {
-		return Frame{}, fmt.Errorf("derives from %q, which must be a stored frame of the table declared by ToFrames", spec.DerivedFrom)
+	if source == nil || source.Source != nil || source.projection == nil || source.Shared != nil {
+		return Frame{}, fmt.Errorf("derives from %q, which must be a stored frame of the table declared by ToFrames, not shared", spec.DerivedFrom)
 	}
 	if source.projection.frameType != spec.Derivation.sourceType {
 		return Frame{}, fmt.Errorf("derives rows of %v, but %q is made of %v", spec.Derivation.sourceType, source.Name, source.projection.frameType)

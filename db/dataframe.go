@@ -130,6 +130,13 @@ func (query *FrameQuery[TableT, RecordT]) Between(column Coln, from, to int64) *
 	return query
 }
 
+// BetweenField filters a ToFrames frame's Key that is not a record column (a bucket the ToFrames
+// computes), by the frame struct's field name.
+func (query *FrameQuery[TableT, RecordT]) BetweenField(fieldName string, from, to int64) *FrameQuery[TableT, RecordT] {
+	query.request.Filters = append(query.request.Filters, FrameFilter{Column: fieldName, From: from, To: to})
+	return query
+}
+
 // Fresh brings the rows up to the records as they are now: the files plus the records written since
 // the frame's last run.
 func (query *FrameQuery[TableT, RecordT]) Fresh() *FrameQuery[TableT, RecordT] {

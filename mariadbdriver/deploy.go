@@ -40,7 +40,12 @@ func Deploy(controllers ...db.Controller) error {
 		}
 		database := mariaTable.mainTable.database
 		tableSpecsByDatabase[database] = append(tableSpecsByDatabase[database], mariaTable.mainTable)
-		tableSpecsByDatabase[database] = append(tableSpecsByDatabase[database], mariaTable.sideTables...)
+		// A shared frame's tables are every writing table's side tables: homologated once.
+		for _, sideTable := range mariaTable.sideTables {
+			if !slices.ContainsFunc(tableSpecsByDatabase[database], func(spec tableSpec) bool { return spec.name == sideTable.name }) {
+				tableSpecsByDatabase[database] = append(tableSpecsByDatabase[database], sideTable)
+			}
+		}
 		mainTableNamesByDatabase[database] = append(mainTableNamesByDatabase[database], mariaTable.Name)
 		if mariaTable.CacheByIDs && !slices.ContainsFunc(tableSpecsByDatabase[database], func(spec tableSpec) bool { return spec.name == cacheSlotsTableName }) {
 			tableSpecsByDatabase[database] = append(tableSpecsByDatabase[database], cacheSlotsTableSpec(database))

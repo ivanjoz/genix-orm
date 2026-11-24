@@ -53,6 +53,14 @@ func resetAndDeploy(t *testing.T, controllers ...db.Controller) {
 	}
 }
 
+// deployAgain deploys the controllers over what is already deployed, as a restart does.
+func deployAgain(t *testing.T, controllers ...db.Controller) {
+	t.Helper()
+	if err := pgdriver.Deploy(controllers...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func makeController[RecordT db.TableBaseInterface[TableT, RecordT], TableT db.TableSchemaInterface[TableT]]() db.Controller {
 	return &pgdriver.PgController[RecordT, TableT]{Schema: db.MakeSchema[RecordT]()}
 }
