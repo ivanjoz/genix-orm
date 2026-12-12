@@ -30,8 +30,8 @@ const (
 	FloatScale = 1e6
 	// MaxMagnitude bounds every value of a line, so the sums of a file stay far from overflowing.
 	MaxMagnitude = 1 << 60
-	// MaxRowColumns bounds a frame's Rows: a row is named by up to 4 values (rowKey).
-	MaxRowColumns = 4
+	// MaxRowColumns bounds a frame's Rows: a row is named by up to 5 values (rowKey).
+	MaxRowColumns = 5
 )
 
 var frameNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)

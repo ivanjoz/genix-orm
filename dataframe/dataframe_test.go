@@ -132,10 +132,11 @@ func TestCompileRules(t *testing.T) {
 	nineSums := []Column{{FieldName: "S1", ColumnID: 11}, {FieldName: "S2", ColumnID: 12}, {FieldName: "S3", ColumnID: 13}, {FieldName: "S4", ColumnID: 14},
 		{FieldName: "S5", ColumnID: 15}, {FieldName: "S6", ColumnID: 16}, {FieldName: "S7", ColumnID: 17}, {FieldName: "S8", ColumnID: 18}}
 	for name, spec := range map[string]Spec{
-		"a name with capitals":   {Name: "Year", Keys: []Column{yearColumn}, Rows: employeeRows, Count: true},
-		"four Keys":              {Name: "a", Keys: []Column{yearColumn, programColumn, minutesColumn, pointsColumn}, Rows: employeeRows, Count: true},
-		"no Rows":                {Name: "a", Keys: []Column{yearColumn}, Count: true},
-		"five Rows":              {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, minutesColumn, pointsColumn, employeeColumn, {FieldName: "Status", ColumnID: 7}}, Count: true},
+		"a name with capitals": {Name: "Year", Keys: []Column{yearColumn}, Rows: employeeRows, Count: true},
+		"four Keys":            {Name: "a", Keys: []Column{yearColumn, programColumn, minutesColumn, pointsColumn}, Rows: employeeRows, Count: true},
+		"no Rows":              {Name: "a", Keys: []Column{yearColumn}, Count: true},
+		"six Rows": {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, minutesColumn, pointsColumn, employeeColumn,
+			{FieldName: "Status", ColumnID: 7}, {FieldName: "Extra", ColumnID: 8}}, Count: true},
 		"neither Sums nor Count": {Name: "a", Keys: []Column{yearColumn}, Rows: employeeRows},
 		"a float Key":            {Name: "a", Keys: []Column{hoursColumn}, Rows: employeeRows, Count: true},
 		"a float Rows column":    {Name: "a", Keys: []Column{yearColumn}, Rows: []Column{programColumn, hoursColumn}, Count: true},
